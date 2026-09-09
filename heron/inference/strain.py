@@ -63,12 +63,23 @@ def taper_strain(strain: np.ndarray, dt: float, roll_off: float = 0.4) -> np.nda
     ndarray
         The windowed strain, same shape as the input.
     """
+    import warnings
+
     from scipy.signal.windows import tukey
 
     strain = np.asarray(strain, dtype=float)
     n = len(strain)
     duration = n * dt
-    alpha = min(1.0, 2.0 * roll_off / duration) if duration > 0 else 1.0
+    alpha = 2.0 * roll_off / duration if duration > 0 else 1.0
+    if alpha >= 1.0:
+        warnings.warn(
+            f"roll_off={roll_off}s tapers the entire {duration:.3f}s segment "
+            "(no flat top survives) -- this silently windows away whatever "
+            "signal sits in the middle of the segment too. Shrink roll_off "
+            "or lengthen the segment if that wasn't intended.",
+            stacklevel=2,
+        )
+        alpha = 1.0
     return strain * tukey(n, alpha=alpha)
 
 

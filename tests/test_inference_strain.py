@@ -5,6 +5,8 @@ gwpy) and, like scripts/fetch_gw150914_psd.py, is validated by actually
 running it (see scripts/fetch_gw150914_strain.py), not by a mocked unit
 test. taper_strain() is pure/deterministic and gets full coverage here.
 """
+import warnings
+
 import numpy as np
 import pytest
 
@@ -38,12 +40,19 @@ class TestTaperStrain:
         out = taper_strain(strain, dt=1.0 / 1000.0, roll_off=0.0)
         assert np.allclose(out, strain)
 
-    def test_roll_off_spanning_full_duration_tapers_everything(self):
-        # duration = 1s, roll_off = 1s -> alpha clipped to 1 (full Hann-like).
+    def test_roll_off_spanning_full_duration_tapers_everything_and_warns(self):
+        # duration = 1s, roll_off = 10s -> alpha clipped to 1 (full Hann-like).
         strain = np.ones(1000)
-        out = taper_strain(strain, dt=1.0 / 1000.0, roll_off=10.0)
+        with pytest.warns(UserWarning, match="tapers the entire"):
+            out = taper_strain(strain, dt=1.0 / 1000.0, roll_off=10.0)
         assert out[0] == pytest.approx(0.0, abs=1e-9)
         assert out[len(strain) // 2] > 0.9  # still near-flat at the centre
+
+    def test_normal_roll_off_does_not_warn(self):
+        strain = np.ones(4096)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            taper_strain(strain, dt=1.0 / 4096.0, roll_off=0.4)
 
     def test_scales_linearly(self):
         rng = np.random.default_rng(1)
