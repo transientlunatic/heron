@@ -1,8 +1,8 @@
 # PP coverage on the frozen checkpoint (task #396/#384). Same settings as pp_demod.sub.
 universe = vanilla
 executable = /home/daniel/repositories/ligo/heron-registry/condor/frozen/run_frozen.sh
-# serenity: torch.cuda unavailable there (2026-11-14)
-requirements = (Machine != "serenity.astro.gla.ac.uk")
+# serenity and balta: torch.cuda unavailable for this env (2026-11-14)
+requirements = (Machine != "serenity.astro.gla.ac.uk") && (Machine != "balta.physics.gla.ac.uk")
 request_gpus = 1
 request_cpus = 2
 request_memory = 8192

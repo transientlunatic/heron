@@ -18,3 +18,11 @@ checkpoints:
     status: variant
     original_path: /home/daniel/heron-keops-bench/phenomd_nonspinning_dense30_demod_env28u_eta_qenv.pt
     trained: 2026-10-02
+  - name: dense30_demod
+    status: variant           # control for the frozen-checkpoint PP test (condor/frozen/oldckpt_pp.sub)
+    sha256: ad31ca726b5391c8cd02a1f21ae4d54ada1b21bf316d552b51bbeb5c47af5478
+    model_class: DemodGPSurrogate
+    canonical_path: /scratch/wiay/daniel/heron-dense45/checkpoints/phenomd_nonspinning_dense30_demod.pt
+    original_path: /home/daniel/heron-keops-bench/phenomd_nonspinning_dense30_demod.pt
+    trained: 2026-07-27
+    tasks: ["#129 Heron Inference Paper", "#396"]

@@ -26,6 +26,8 @@ roll_off=0.4s in heron.inference.strain would taper the *entire* segment,
 including the merger itself -- see taper_strain's warning). That lands
 N=1024 at sample_rate=1024Hz, ~8x cheaper than the N=2048 configuration
 already validated to run in under two minutes on CPU.
+(Those cost figures predate the ``linalg="stationary"`` solver, now the
+default, which avoids the dense per-call factorisation.)
 
 Usage::
 

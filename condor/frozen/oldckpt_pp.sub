@@ -1,0 +1,18 @@
+# CONTROL: PP on the OLD dense30_demod.pt with current code, to separate checkpoint from code effects.
+universe = vanilla
+executable = /home/daniel/repositories/ligo/heron-registry/condor/frozen/run_oldckpt.sh
+# serenity and balta: torch.cuda unavailable for this env (2026-11-14)
+requirements = (Machine != "serenity.astro.gla.ac.uk") && (Machine != "balta.physics.gla.ac.uk")
+request_gpus = 1
+request_cpus = 2
+request_memory = 8192
+should_transfer_files = NO
+getenv = false
+arguments = /scratch/wiay/daniel/heron-frozen/results/pp_oldckpt_$(tag).npz scripts/pp_plot_demod.py --device cuda --n-injections 300 --q-bounds 0.45 0.90 --tc-half-ms 3.0 --approximant IMRPhenomD --distance $(distance) --n-q 225 --n-tc 61 --seed 0 --plot
+output = /scratch/wiay/daniel/heron-frozen/condor_logs/pp_oldckpt_$(tag).out
+error = /scratch/wiay/daniel/heron-frozen/condor_logs/pp_oldckpt_$(tag).err
+log = /scratch/wiay/daniel/heron-frozen/condor_logs/pp_oldckpt_$(tag).log
+queue tag,distance from (
+  snr20_main, 1500
+  snr24_main, 1285.3
+)
