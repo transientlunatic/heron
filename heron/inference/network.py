@@ -62,17 +62,20 @@ from __future__ import annotations
 
 import inspect
 import math
+import warnings
 
 import numpy as np
 import torch
-from scipy.special import i0e
+from scipy.special import i0e, logsumexp
 
 from heron.likelihood import LowRankMarginalLogLikelihood, MarginalLogLikelihood
 from heron.noise import noise_covariance
+from heron.stationary import StationaryMarginalLikelihood, StationaryNoise, correlate
 from heron.inference.projection import (
     project_factors,
     project_polarisations,
     project_variances,
+    variance_window,
 )
 
 _LOG_2PI = math.log(2.0 * math.pi)
@@ -98,15 +101,20 @@ def _waveform_variance(waveform) -> np.ndarray:
 
 
 class _DetectorChannel:
-    """Per-detector precomputed state: HP-filtered data + noise Cholesky."""
+    """Per-detector precomputed state: HP-filtered data + noise model.
 
-    __slots__ = ("detector", "data", "L_C", "C")
+    ``linalg="dense"`` fills ``L_C``/``C`` (dense Cholesky); ``"stationary"``
+    fills ``noise`` (a :class:`~heron.stationary.StationaryNoise`) instead.
+    """
 
-    def __init__(self, detector, data, L_C, C):
+    __slots__ = ("detector", "data", "L_C", "C", "noise")
+
+    def __init__(self, detector, data, L_C=None, C=None, noise=None):
         self.detector = detector
         self.data = data
         self.L_C = L_C
         self.C = C
+        self.noise = noise
 
 
 class NetworkLikelihood:
@@ -145,6 +153,39 @@ class NetworkLikelihood:
         module docstring for the exact/approximate distinction. When enabled,
         ``params`` passed to ``__call__`` must NOT contain
         ``coalescence_phase``/``phase`` (raises ``ValueError`` if present).
+    marginalize_time : bool
+        Marginalise geocentre coalescence time over the uniform prior
+        ``time_prior`` instead of sampling it (default ``False``). Needs
+        ``linalg="stationary"``. Because ``C`` and ``P`` are circulant they
+        commute with time shifts, and the template and its (tapered) variance
+        move rigidly with ``tc``; so one surrogate evaluation at the centre of
+        the prior gives the likelihood at every sample-grid shift in the prior
+        exactly: a fixed log-determinant, the cross term by FFT
+        cross-correlation, and the data term by one batched solve. The
+        marginal is the average over that grid. Shifts are cyclic, so the
+        template and its variance must be negligible within
+        ``max|tc - centre|`` of the segment ends (the variance taper and the
+        usual data taper see to this). Antenna patterns and detector delays
+        are evaluated at the prior centre. ``params`` must not contain ``tc``
+        / ``geocent_time``. Combines with ``marginalize_phase``. See
+        :meth:`time_series` for reconstructing ``tc`` posterior samples.
+    time_prior : (float, float) or None
+        Geocentre ``tc`` prior bounds (GPS seconds) for ``marginalize_time``.
+    time_resolution : float
+        Spacing (seconds) of the ``tc`` grid used for time marginalisation,
+        default 50 µs. The ``tc`` likelihood peak is ~1/(2π B ρ) wide (≈0.1 ms
+        at SNR ~20), far narrower than a sample at typical rates, so the grid
+        is refined below the sample spacing: the cross term (which carries the
+        sharp ``tc`` dependence) by zero-padded FFT and the data-only term by
+        phase-ramp-shifting the whitened data, i.e. both use the exact
+        band-limited fractional shift. This requires the template to be
+        band-limited at the sample rate: sampling a waveform with power above
+        Nyquist aliases it, the fractional shift of the aliased samples is not
+        the shifted waveform, and the result can be off by tens of nats (seen
+        at 512 Hz for a 60 Msun merger, which has ~1% of its power above
+        256 Hz). A warning is issued when the template carries significant
+        power in the top of the band. Set to the sample spacing to disable
+        refinement (whole-sample shifts are exact regardless).
     covariance_inflation : float
         Scalar multiplier applied to K's variance (not the mean) wherever it
         is used, after any k-smoothing envelope. Default 1.0 (no-op). Unlike
@@ -192,7 +233,14 @@ class NetworkLikelihood:
         k_smoothing_offsets: list[float] | None = None,
         k_smoothing_param: str = "mass_ratio",
         marginalize_phase: bool = False,
+        marginalize_time: bool = False,
+        time_prior: tuple[float, float] | None = None,
+        time_resolution: float = 5e-5,
         covariance_inflation: float = 1.0,
+        data_taper: float | None = None,
+        variance_taper: float | None = 0.02,
+        linalg: str | None = None,
+        linalg_options: dict | None = None,
         waveform_covariance: str = "diagonal",
         covariance_rank: int | None = None,
     ):
@@ -230,6 +278,42 @@ class NetworkLikelihood:
             )
         self._lowrank = (waveform_covariance == "lowrank") and use_waveform_uncertainty
         self._covariance_rank = covariance_rank
+        if linalg is None:
+            linalg = "dense" if self._lowrank else "stationary"
+        if linalg not in ("stationary", "dense"):
+            raise ValueError(f"linalg must be 'stationary' or 'dense'; got {linalg!r}")
+        if self._lowrank and linalg != "dense":
+            raise ValueError("waveform_covariance='lowrank' requires linalg='dense'")
+        if self._lowrank and marginalize_time:
+            raise ValueError(
+                "marginalize_time is not supported with waveform_covariance='lowrank'"
+            )
+        self._linalg = linalg
+        self._variance_taper = None if variance_taper is None else float(variance_taper)
+        self._linalg_options = dict(linalg_options or {})
+        self._noise_args = dict(f_low=f_low, f_high=f_high,
+                                jitter=jitter, jitter_rel=jitter_rel)
+        self._data_window = None
+        if data_taper is not None:
+            from heron.inference.strain import tukey_window
+            dt = float(self.times[1] - self.times[0])
+            self._data_window = tukey_window(len(self.times), dt, float(data_taper))
+        self._marginalize_time = marginalize_time
+        self._taper_warned = False
+        self._alias_warned = False
+        if marginalize_time:
+            if linalg != "stationary":
+                raise ValueError("marginalize_time requires linalg='stationary'")
+            if time_prior is None:
+                raise ValueError("marginalize_time requires time_prior=(tc_min, tc_max)")
+            lo, hi = map(float, time_prior)
+            dt = float(self.times[1] - self.times[0])
+            self._oversample = max(1, int(np.ceil(dt / float(time_resolution) - 1e-9)))
+            step = dt / self._oversample
+            half = int(np.floor(0.5 * (hi - lo) / step))
+            self._tc_centre = 0.5 * (lo + hi)
+            self._shifts = np.arange(-half, half + 1)            # in units of `step`
+            self._tc_grid = self._tc_centre + self._shifts * step
 
         # Only the diagonal of K is ever used (project_variances). If the
         # surrogate's predict() accepts a `covariance` mode, request the cheap
@@ -248,21 +332,30 @@ class NetworkLikelihood:
         dt = float(self.times[1] - self.times[0])
         self._freqs = np.fft.rfftfreq(self._n, d=dt)
         self._hp_mask = self._freqs >= f_low
-        self._P = self._build_projection_matrix()
+        # The dense N x N projector is only needed by the dense diagonal-K path
+        # (a low-rank factor is high-passed column-wise instead).
+        self._P = (
+            self._build_projection_matrix()
+            if linalg == "dense" and not self._lowrank else None
+        )
 
         self._channels: list[_DetectorChannel] = []
         for det in detectors:
             if det.prefix not in data:
                 raise KeyError(f"no data supplied for detector {det.prefix}")
-            C = noise_covariance(
-                self.times, det.psd_fn, f_low=f_low, f_high=f_high,
-                jitter=jitter, jitter_rel=jitter_rel,
-            )
+            d = self._hp_filter(np.asarray(data[det.prefix], dtype=float))
+            if linalg == "stationary":
+                noise = StationaryNoise(
+                    self.times, det.psd_fn, dtype=dtype, device=self.device,
+                    **self._noise_args,
+                )
+                self._channels.append(_DetectorChannel(det, d, noise=noise))
+                continue
+            C = noise_covariance(self.times, det.psd_fn, **self._noise_args)
             L_C = torch.linalg.cholesky(
                 torch.as_tensor(C, dtype=dtype, device=self.device)
             )
-            d = self._hp_filter(np.asarray(data[det.prefix], dtype=float))
-            self._channels.append(_DetectorChannel(det, d, L_C, C))
+            self._channels.append(_DetectorChannel(det, d, L_C=L_C, C=C))
 
     # ------------------------------------------------------------------
     # Helpers
@@ -312,6 +405,42 @@ class NetworkLikelihood:
         sqrt_var = np.sqrt(np.clip(var, 0.0, None))
         B = self._P * sqrt_var[None, :]
         return B @ B.T
+
+    def _taper(self, intrinsic: dict, t_rel: np.ndarray, k_diag):
+        """Apply the out-of-training-window variance taper (if enabled)."""
+        bounds_fn = getattr(self.surrogate, "training_time_bounds", None)
+        if k_diag is None or self._variance_taper is None or bounds_fn is None:
+            return k_diag
+        bounds = bounds_fn(intrinsic)
+        if bounds is None:
+            return k_diag
+        return k_diag * variance_window(t_rel, bounds, self._variance_taper)
+
+    def _marginal(self, ch: _DetectorChannel, mu: np.ndarray, cov):
+        """Per-detector ``log N(., mu, C + K)`` evaluator.
+
+        ``cov`` is what :meth:`_detector_model` returned: for diagonal K the raw
+        (unprojected, uninflated) variance, with ``K = P diag(cov) P``; for
+        low-rank K the detector-frame factor ``U`` (already projected and
+        inflated), with ``K = U U^T``.  ``None`` means K = 0.  Returns an
+        object with ``__call__(d)`` and ``inner(x, y)``.
+        """
+        if self._lowrank:
+            return _DenseMarginal(LowRankMarginalLogLikelihood(ch.L_C, mu, cov))
+        k_diag = cov
+        if k_diag is not None:
+            k_diag = self._covariance_inflation * k_diag
+        if self._linalg == "stationary":
+            return StationaryMarginalLikelihood(
+                ch.noise, mu, k_diag, **self._linalg_options
+            )
+        # Scalar 0.0 rather than an N×N zeros array: MarginalLogLikelihood
+        # detects an all-zero K from a cheap count_nonzero and takes an O(N²)
+        # fast path (a dense N×N zero matrix is multi-GB at real-data N).
+        K = 0.0 if k_diag is None else self._project_diag(k_diag)
+        return _DenseMarginal(MarginalLogLikelihood(
+            C=None, mu=mu, K=K, dtype=self.dtype, device=self.device, _L_C=ch.L_C,
+        ))
 
     def _predict(self, params: dict, mode: str):
         """Call the surrogate, requesting covariance ``mode`` when supported.
@@ -437,65 +566,170 @@ class NetworkLikelihood:
                 "coalescence_phase is analytically marginalised "
                 "(marginalize_phase=True); do not include it in params."
             )
+        if self._marginalize_time:
+            series = self._time_series(params)
+            return float(logsumexp(series) - math.log(len(series)))
         intrinsic, extr = self._split_params(params)
         if self._marginalize_phase:
             return self._log_likelihood_marginal_phase(intrinsic, extr)
         return self._log_likelihood_fixed_phase(intrinsic, extr)
 
-    def _log_likelihood_fixed_phase(self, intrinsic: dict, extr: dict) -> float:
-        tc = extr["tc"]
-        total = 0.0
-        predict_mode = self._predict_mode()
+    def time_series(self, params: dict) -> tuple[np.ndarray, np.ndarray]:
+        """``(tc_grid, log L(tc))`` over the time prior grid (``marginalize_time``).
+
+        ``log L`` is the (phase-marginalised, if enabled) log-likelihood at each
+        geocentre ``tc`` on the sample grid. Draw ``tc`` posterior samples for a
+        posterior point by sampling this grid with weights ``exp(log L)``.
+        """
+        if not self._marginalize_time:
+            raise ValueError("time_series needs marginalize_time=True")
+        return self._tc_grid.copy(), self._time_series(params)
+
+    def _time_series(self, params: dict) -> np.ndarray:
+        if "tc" in params or "geocent_time" in params:
+            raise ValueError(
+                "tc is analytically marginalised (marginalize_time=True); "
+                "do not include it in params."
+            )
+        if self._marginalize_phase and ("coalescence_phase" in params or "phase" in params):
+            raise ValueError(
+                "coalescence_phase is analytically marginalised "
+                "(marginalize_phase=True); do not include it in params."
+            )
+        intrinsic, extr = self._split_params({**params, "tc": self._tc_centre})
+        shifts, u = self._shifts, self._oversample
+        const = np.zeros(len(shifts))
+        p_tot = np.zeros(len(shifts))
+        q_tot = np.zeros(len(shifts))
+        phases = [0.0, _QUARTER_TURN] if self._marginalize_phase else [extr["coalescence_phase"]]
 
         for ch in self._channels:
-            det = ch.detector
-            dt_geo = det.time_delay_from_geocentre(extr["ra"], extr["dec"], tc)
-            t_rel = self.times - (tc + dt_geo)
-
-            surrogate_params = {**intrinsic, "times": t_rel}
-            if self._lowrank:
-                wf, factors = self._predict_factor(surrogate_params)
+            mus, k_diag = self._detector_model(ch, intrinsic, extr, phases)
+            if u > 1 and not self._alias_warned:
+                self._check_band_limited(ch, mus[0])
+            if self._data_window is not None and not self._taper_warned:
+                self._check_taper_edges(ch, mus[0])
+            mll = self._marginal(ch, mus[0], k_diag)
+            d = ch.noise.tensor(ch.data)
+            z_a = mll.solve(mus[0])
+            # (S_k^T d - mu)^T Sigma^-1 (S_k^T d - mu) = D_k - 2 X_k + mu^T Sigma^-1 mu
+            dd = mll.shifted_quadratic(d, shifts, oversample=u).cpu().numpy()
+            xa = correlate(z_a, d, shifts, oversample=u).cpu().numpy()
+            aa = float(torch.dot(ch.noise.tensor(mus[0]), z_a))
+            base = -0.5 * mll.log_det - 0.5 * self._n * _LOG_2PI
+            if self._marginalize_phase:
+                z_b = mll.solve(mus[1])
+                p_tot += xa
+                q_tot += correlate(z_b, d, shifts, oversample=u).cpu().numpy()
+                const += base - 0.5 * (dd + aa)
             else:
-                wf = self._predict(surrogate_params, predict_mode)
+                const += base - 0.5 * (dd - 2.0 * xa + aa)
 
-            fp, fc = det.antenna_patterns(extr["ra"], extr["dec"], extr["psi"], tc)
-            mu, k_diag = project_polarisations(
-                wf, f_plus=fp, f_cross=fc,
-                distance=extr["distance"], distance_ref=self._distance_ref,
-                inclination=extr["inclination"],
-                coalescence_phase=extr["coalescence_phase"],
+        if self._marginalize_phase:
+            r = np.hypot(p_tot, q_tot)
+            return const + r + np.log(i0e(r))
+        return const
+
+    def _check_taper_edges(self, ch, mu: np.ndarray, threshold: float = 1e-4) -> None:
+        """Warn (once) if the windowed template has power where the window < 1.
+
+        With ``marginalize_time`` the data window stays on the sample grid
+        while the template shifts, so the shifted-template algebra is only
+        exact where the window is flat.
+        """
+        edge = self._data_window < 1.0 - 1e-12
+        shift = int(np.max(np.abs(self._shifts))) // self._oversample + 1
+        if 2 * shift + 1 >= len(edge):
+            edge = np.ones_like(edge, dtype=bool)
+        else:
+            edge = np.convolve(edge.astype(float), np.ones(2 * shift + 1), "same") > 0
+        mu_edge = np.where(edge, mu, 0.0)
+        g = ch.noise.g_spectrum()
+        num = float((torch.abs(torch.fft.rfft(ch.noise.tensor(mu_edge))) ** 2 * g).sum())
+        den = float((torch.abs(torch.fft.rfft(ch.noise.tensor(mu))) ** 2 * g).sum())
+        if den > 0 and num / den > threshold:
+            self._taper_warned = True
+            warnings.warn(
+                f"{num / den:.1e} of the whitened template power lies within the data "
+                "taper's roll-off (widened by the time prior): time marginalisation "
+                "holds the window fixed while the template shifts, so it is approximate "
+                "here. Use a longer segment or a shorter roll-off.",
+                stacklevel=3,
             )
-            mu = self._hp_filter(mu)
 
-            if self._lowrank:
-                U = self._detector_factor(factors, fp, fc, extr,
-                                          extr["coalescence_phase"])
-                total += LowRankMarginalLogLikelihood(ch.L_C, mu, U)(ch.data)
-                continue
+    def _check_band_limited(self, ch, mu: np.ndarray, threshold: float = 1e-4) -> None:
+        """Warn (once) if the whitened template has significant power near Nyquist.
 
-            if self.use_waveform_uncertainty:
-                if self._k_smoothing_offsets:
-                    var_p, var_c = self._enveloped_variances(wf, surrogate_params)
-                    k_diag = project_variances(
-                        var_p, var_c, f_plus=fp, f_cross=fc,
-                        distance=extr["distance"], distance_ref=self._distance_ref,
-                        inclination=extr["inclination"],
-                        coalescence_phase=extr["coalescence_phase"],
-                    )
-                K = self._project_diag(self._covariance_inflation * k_diag)
-            else:
-                # Scalar 0.0 rather than an N×N zeros array: MarginalLogLikelihood
-                # detects an all-zero K from a cheap count_nonzero and takes an
-                # O(N²) fast path, so there's no reason to pay for (or allocate)
-                # a dense N×N zero matrix just to represent "no K" — material at
-                # real-data N (multi-GB for a single such array).
-                K = 0.0
+        Sub-sample time marginalisation shifts the sampled template by a
+        band-limited phase ramp, which is only the shifted waveform if the
+        sampling did not alias it.  Power in the top 10% of the band is the
+        tell-tale.
+        """
+        power = (torch.abs(torch.fft.rfft(ch.noise.tensor(mu))) ** 2
+                 * ch.noise.g_spectrum()).cpu().numpy()
+        top = self._freqs >= 0.9 * self._freqs[-1]
+        frac = float(power[top].sum() / max(power.sum(), 1e-300))
+        if frac > threshold:
+            self._alias_warned = True
+            warnings.warn(
+                f"{frac:.1e} of the whitened template power is within 10% of Nyquist "
+                f"({self._freqs[-1]:.0f} Hz): the template is probably aliased at this "
+                "sample rate, and sub-sample time marginalisation can then be wrong "
+                "by many nats. Raise the sample rate, or set time_resolution to the "
+                "sample spacing.",
+                stacklevel=3,
+            )
 
-            total += MarginalLogLikelihood(
-                C=None, mu=mu, K=K, dtype=self.dtype, device=self.device,
-                _L_C=ch.L_C,
-            )(ch.data)
+    def _detector_model(self, ch, intrinsic: dict, extr: dict, phases: list[float]):
+        """Projected, high-passed mean(s) and tapered covariance for one detector.
 
+        Returns ``([mu(phase) for phase in phases], cov)`` with ``cov``
+        evaluated at ``phases[0]``: the per-sample variance, or the factor ``U``
+        for low-rank K (``None`` without waveform uncertainty).
+        """
+        tc = extr["tc"]
+        dt_geo = ch.detector.time_delay_from_geocentre(extr["ra"], extr["dec"], tc)
+        t_rel = self.times - (tc + dt_geo)
+        surrogate_params = {**intrinsic, "times": t_rel}
+        if self._lowrank:
+            wf, factors = self._predict_factor(surrogate_params)
+        else:
+            wf = self._predict(surrogate_params, self._predict_mode())
+        fp, fc = ch.detector.antenna_patterns(extr["ra"], extr["dec"], extr["psi"], tc)
+        proj = dict(f_plus=fp, f_cross=fc, distance=extr["distance"],
+                    distance_ref=self._distance_ref, inclination=extr["inclination"])
+        win = self._data_window
+        mus = []
+        k_diag = None
+        for i, phase in enumerate(phases):
+            mu, kd = project_polarisations(wf, coalescence_phase=phase, **proj)
+            if win is not None:
+                mu = win * mu
+            mus.append(self._hp_filter(mu))
+            if i == 0:
+                k_diag = kd
+        if self._lowrank:
+            # Variance tapers become square-root tapers on the factor's rows.
+            row = np.ones(self._n) if win is None else np.array(win, dtype=float)
+            row = row * np.sqrt(self._taper(intrinsic, t_rel, np.ones(self._n)))
+            factors = {pol: row[:, None] * f for pol, f in factors.items()}
+            return mus, self._detector_factor(factors, fp, fc, extr, phases[0])
+        if self.use_waveform_uncertainty:
+            if self._k_smoothing_offsets:
+                var_p, var_c = self._enveloped_variances(wf, surrogate_params)
+                k_diag = project_variances(var_p, var_c, coalescence_phase=phases[0], **proj)
+        else:
+            k_diag = None
+        k_diag = self._taper(intrinsic, t_rel, k_diag)
+        if win is not None and k_diag is not None:
+            k_diag = win**2 * k_diag
+        return mus, k_diag
+
+    def _log_likelihood_fixed_phase(self, intrinsic: dict, extr: dict) -> float:
+        total = 0.0
+        for ch in self._channels:
+            mus, k_diag = self._detector_model(ch, intrinsic, extr, [extr["coalescence_phase"]])
+            total += self._marginal(ch, mus[0], k_diag)(ch.data)
         return float(total)
 
     def _log_likelihood_marginal_phase(self, intrinsic: dict, extr: dict) -> float:
@@ -518,73 +752,43 @@ class NetworkLikelihood:
         ``scipy.special.i0e`` for numerical stability at large argument:
         ``log I0(x) = x + log(i0e(x))``).
         """
-        tc = extr["tc"]
-        predict_mode = self._predict_mode()
-
         const_total = 0.0
         p_total = 0.0
         q_total = 0.0
 
         for ch in self._channels:
-            det = ch.detector
-            dt_geo = det.time_delay_from_geocentre(extr["ra"], extr["dec"], tc)
-            t_rel = self.times - (tc + dt_geo)
-
-            surrogate_params = {**intrinsic, "times": t_rel}
-            if self._lowrank:
-                wf, factors = self._predict_factor(surrogate_params)
-            else:
-                wf = self._predict(surrogate_params, predict_mode)
-
-            fp, fc = det.antenna_patterns(extr["ra"], extr["dec"], extr["psi"], tc)
-            mu_a, k_diag = project_polarisations(
-                wf, f_plus=fp, f_cross=fc,
-                distance=extr["distance"], distance_ref=self._distance_ref,
-                inclination=extr["inclination"], coalescence_phase=0.0,
-            )
-            mu_q, _ = project_polarisations(
-                wf, f_plus=fp, f_cross=fc,
-                distance=extr["distance"], distance_ref=self._distance_ref,
-                inclination=extr["inclination"], coalescence_phase=_QUARTER_TURN,
-            )
-            mu_a = self._hp_filter(mu_a)
-            mu_b = self._hp_filter(mu_q)
-
-            if self._lowrank:
-                # K held at the phi_c = 0 reference, as for the diagonal path.
-                U = self._detector_factor(factors, fp, fc, extr, 0.0)
-                mll = LowRankMarginalLogLikelihood(ch.L_C, mu_a, U)
-            else:
-                if self.use_waveform_uncertainty:
-                    if self._k_smoothing_offsets:
-                        var_p, var_c = self._enveloped_variances(wf, surrogate_params)
-                        k_diag = project_variances(
-                            var_p, var_c, f_plus=fp, f_cross=fc,
-                            distance=extr["distance"], distance_ref=self._distance_ref,
-                            inclination=extr["inclination"], coalescence_phase=0.0,
-                        )
-                    K = self._project_diag(self._covariance_inflation * k_diag)
-                else:
-                    K = 0.0  # see the fixed-phase branch's comment on this fast path
-
-                mll = MarginalLogLikelihood(
-                    C=None, mu=mu_a, K=K, dtype=self.dtype, device=self.device,
-                    _L_C=ch.L_C,
-                )
-            u_a = mll.whiten(mu_a)
-            u_b = mll.whiten(mu_b)
-            u_d = mll.whiten(ch.data)
-
-            aa = float(torch.dot(u_a, u_a))
-            dd = float(torch.dot(u_d, u_d))
-            p_total += float(torch.dot(u_a, u_d))
-            q_total += float(torch.dot(u_b, u_d))
-            const_total += -0.5 * (dd + aa) - 0.5 * mll.log_det - 0.5 * mll.n * _LOG_2PI
+            (mu_a, mu_b), k_diag = self._detector_model(
+                ch, intrinsic, extr, [0.0, _QUARTER_TURN])
+            mll = self._marginal(ch, mu_a, k_diag)
+            aa = mll.inner(mu_a, mu_a)
+            dd = mll.inner(ch.data, ch.data)
+            p_total += mll.inner(mu_a, ch.data)
+            q_total += mll.inner(mu_b, ch.data)
+            const_total += -0.5 * (dd + aa) - 0.5 * mll.log_det - 0.5 * self._n * _LOG_2PI
 
         r = math.hypot(p_total, q_total)
         return float(const_total + r + math.log(i0e(r)))
 
     @property
     def noise_covariances(self) -> dict[str, np.ndarray]:
-        """The pre-computed noise covariance per detector prefix."""
-        return {ch.detector.prefix: ch.C for ch in self._channels}
+        """The noise covariance per detector prefix (dense; built on demand
+        for the stationary path, so avoid at large N)."""
+        return {
+            ch.detector.prefix: ch.C if ch.C is not None else ch.noise.dense_covariance()
+            for ch in self._channels
+        }
+
+
+class _DenseMarginal:
+    """Adapts :class:`MarginalLogLikelihood` to the ``inner``/``log_det``
+    interface shared with :class:`~heron.stationary.StationaryMarginalLikelihood`."""
+
+    def __init__(self, mll: MarginalLogLikelihood):
+        self._mll = mll
+        self.log_det = mll.log_det
+
+    def __call__(self, d) -> float:
+        return self._mll(d)
+
+    def inner(self, x, y) -> float:
+        return float(torch.dot(self._mll.whiten(x), self._mll.whiten(y)))

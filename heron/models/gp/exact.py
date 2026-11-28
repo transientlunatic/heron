@@ -23,6 +23,9 @@ from .kernels import (
     build_additive_floor_kernel,
     WarpedMaternKernel,
     Q_WARP_FUNCTIONS,
+    TimeEnvelope,
+    EnvelopeKernel,
+    EnvelopeNoise,
 )
 
 from .checkpoint import (
@@ -65,6 +68,8 @@ class _ExactGPModel(gpytorch.models.ExactGP):
         q_floor_outputscale_min: float = 0.05,
         q_floor_outputscale_init: float | None = None,
         q_warping: str | None = None,
+        envelope_knots: int = 0,
+        q_envelope_knots: int = 0,
     ):
         import math
         from gpytorch.priors import LogNormalPrior
@@ -234,6 +239,17 @@ class _ExactGPModel(gpytorch.models.ExactGP):
         product_kernel = kernels[0]
         for k in kernels[1:]:
             product_kernel = product_kernel * k
+        if envelope_knots:
+            # Learned amplitude envelope s(t) shared by kernel and noise:
+            # k = s(t)s(t')k0, noise = sigma^2 s(t)^2 (see TimeEnvelope).
+            envelope = TimeEnvelope(train_x[:, -1], envelope_knots)
+            q_envelope = (
+                TimeEnvelope(train_x[:, 0], q_envelope_knots, max_log=3.0) if q_envelope_knots else None
+            )
+            product_kernel = EnvelopeKernel(product_kernel, envelope, q_envelope)
+            self.likelihood.noise_covar = EnvelopeNoise(
+                envelope, q_envelope, noise_constraint=gpytorch.constraints.GreaterThan(noise_floor),
+            )
         self.covar_module = gpytorch.kernels.ScaleKernel(product_kernel)
 
         # Initialise outputscale and noise from data statistics.
@@ -317,6 +333,10 @@ class ExactGPSurrogate(WaveformSurrogate):
         q_floor_outputscale_min: float = 0.05,
         q_floor_outputscale_init: float | None = None,
         q_warping: str | None = None,
+        envelope_knots: int = 0,
+        q_envelope_knots: int = 0,
+        envelope_smoothness: float = 1e-3,
+        objective: str = "mll",
     ):
         self._device = torch.device(device)
         self.output_scale = output_scale
@@ -327,6 +347,12 @@ class ExactGPSurrogate(WaveformSurrogate):
         self.ls_min_q = ls_min_q
         self.noise_floor_rel = noise_floor_rel
         self.cholesky_size = cholesky_size
+        # Runtime-only (never saved): evaluate the diagonal variance on this
+        # many points and interpolate. See _latent_variance.
+        self.variance_grid: int | None = None
+        # Time-dependent fit-residual variance (see calibrate_residual_variance);
+        # None = not calibrated (latent variance only, previous behaviour).
+        self.residual_profile: dict | None = None
         self.merger_kernel = merger_kernel
         self.ls_min_time_merger = ls_min_time_merger
         self.merger_center = merger_center
@@ -336,6 +362,12 @@ class ExactGPSurrogate(WaveformSurrogate):
         self.q_floor_outputscale_min = q_floor_outputscale_min
         self.q_floor_outputscale_init = q_floor_outputscale_init
         self.q_warping = q_warping
+        self.envelope_knots = int(envelope_knots)
+        self.q_envelope_knots = int(q_envelope_knots)
+        self.envelope_smoothness = float(envelope_smoothness)
+        if objective not in ("mll", "loo"):
+            raise ValueError("objective must be 'mll' or 'loo'")
+        self.objective = objective
 
         # Set up warping
         if isinstance(warping, str):
@@ -386,6 +418,8 @@ class ExactGPSurrogate(WaveformSurrogate):
                 q_floor_outputscale_min=q_floor_outputscale_min,
                 q_floor_outputscale_init=q_floor_outputscale_init,
                 q_warping=q_warping,
+                envelope_knots=self.envelope_knots,
+                q_envelope_knots=self.q_envelope_knots,
             ).to(self._device)
             model.likelihood.to(self._device)
             self.models[name] = model
@@ -401,6 +435,76 @@ class ExactGPSurrogate(WaveformSurrogate):
 
         if training_iterations > 0:
             self._train(training_iterations, optimizer_type=optimizer, lr=lr)
+
+    @staticmethod
+    def _block_loo_nll(model, output) -> torch.Tensor:
+        """Leave-one-parameter-node-out predictive NLL per training point.
+
+        Each block is all rows sharing the same non-time inputs (one mass
+        ratio). With P = (K + noise)^-1 and alpha = P y, leaving block B out
+        gives a Gaussian with mean y_B - P_BB^-1 alpha_B and covariance
+        P_BB^-1, so the score is exact and needs no refits.
+        """
+        x = model.train_x
+        y = model.train_y.double()
+        Ky = model.likelihood(output, *model.train_inputs).covariance_matrix.double()
+        Ky = Ky + 1e-6 * torch.diagonal(Ky).mean().detach() * torch.eye(
+            Ky.shape[0], dtype=Ky.dtype, device=Ky.device)
+        L = torch.linalg.cholesky(Ky)
+        P = torch.cholesky_inverse(L)
+        alpha = P @ y
+        _, inverse = torch.unique(x[:, :-1], dim=0, return_inverse=True)
+        nll = y.new_zeros(())
+        for g in range(int(inverse.max()) + 1):
+            idx = (inverse == g).nonzero(as_tuple=True)[0]
+            Pbb = P[idx][:, idx]
+            Lb = torch.linalg.cholesky(Pbb)
+            z = torch.linalg.solve_triangular(Lb, alpha[idx, None], upper=False)
+            nll = nll + 0.5 * (z.pow(2).sum() - 2.0 * torch.log(torch.diagonal(Lb)).sum())
+        return nll / y.numel()
+
+    def fit_scale_fields_loo(self, iterations: int = 30) -> dict[str, list[float]]:
+        """Refit only the amplitude fields (time envelope, q envelope, outputscale)
+        against the leave-one-parameter-node-out predictive likelihood.
+
+        Lengthscales and noise stay at their marginal-likelihood values.
+        Marginal likelihood only sees the fit at the nodes, so it cannot place
+        variance where the between-node error is large; the LOO score can.
+        """
+        self._predict_models = None
+        history = {}
+        for name, model in self.models.items():
+            free = []
+            for pname, p in model.named_parameters():
+                p.requires_grad_("envelope" in pname or "raw_outputscale" in pname)
+                if p.requires_grad:
+                    free.append(p)
+            model.train()
+            model.likelihood.train()
+            opt = torch.optim.LBFGS(free, lr=1.0, line_search_fn="strong_wolfe", max_iter=20)
+            losses = []
+            cholesky_ctx = gpytorch.settings.max_cholesky_size(self.cholesky_size)
+
+            def closure():
+                opt.zero_grad()
+                with cholesky_ctx:
+                    loss = self._block_loo_nll(model, model(model.train_x))
+                for module in model.modules():
+                    if isinstance(module, TimeEnvelope):
+                        loss = loss + self.envelope_smoothness * module.roughness()
+                loss.backward()
+                losses.append(float(loss.item()))
+                return loss
+
+            for _ in range(iterations):
+                opt.step(closure)
+            for p in model.parameters():
+                p.requires_grad_(True)
+            model.eval()
+            model.likelihood.eval()
+            history[name] = losses
+            logger.info(f"  [{name}] LOO scale-field fit: {losses[0]:.4f} -> {losses[-1]:.4f}")
+        return history
 
     def _train(
         self,
@@ -452,7 +556,13 @@ class ExactGPSurrogate(WaveformSurrogate):
                     opt.zero_grad()
                     with cholesky_ctx:
                         output = model(model.train_x)
-                        loss = -mll(output, model.train_y)
+                        if self.objective == "loo":
+                            loss = self._block_loo_nll(model, output)
+                        else:
+                            loss = -mll(output, model.train_y)
+                    for module in model.modules():
+                        if isinstance(module, TimeEnvelope):
+                            loss = loss + self.envelope_smoothness * module.roughness()
                     loss.backward()
                     loss_val = float(loss.item())
                     loss_history.append(loss_val)
@@ -523,6 +633,27 @@ class ExactGPSurrogate(WaveformSurrogate):
                 self._predict_models[name] = pm
         return self._predict_models
 
+    def training_time_bounds(self, parameters: dict) -> tuple[float, float]:
+        """Training time window at ``parameters['mass_ratio']``, in seconds.
+
+        Each training mass ratio has its own time support; the bounds are
+        interpolated linearly in mass ratio between the bracketing training
+        nodes (clamped at the ends) and scaled by ``total_mass`` exactly as
+        :meth:`_build_eval_points` scales the evaluation times.
+        """
+        nodes = getattr(self, "_time_bounds_by_q", None)
+        if nodes is None:
+            x = self._train_x_raw.detach().cpu().numpy()
+            qs = np.unique(x[:, 0])
+            t0 = np.array([x[x[:, 0] == q, -1].min() for q in qs])
+            t1 = np.array([x[x[:, 0] == q, -1].max() for q in qs])
+            nodes = self._time_bounds_by_q = (qs, t0, t1)
+        qs, t0, t1 = nodes
+        q = float(parameters["mass_ratio"])
+        mass_factor = parameters.get("total_mass", self.mass_factor) / self.mass_factor
+        return (float(np.interp(q, qs, t0)) * mass_factor,
+                float(np.interp(q, qs, t1)) * mass_factor)
+
     def _build_eval_points(self, parameters: dict):
         """Build the warped (mass_ratio, time) evaluation grid.
 
@@ -533,7 +664,10 @@ class ExactGPSurrogate(WaveformSurrogate):
         -------
         points_warped : torch.Tensor, shape (N, D), float64, on self._device
         times_np : ndarray, shape (N,)
-        distance_factor : float
+        amplitude_divisor : float
+            ``(D / D_ref) / (M / M_ref)``: divide the reference-scale strain
+            by this (and its variance by its square). Strain scales as M/D, so
+            the time stretch for total mass M comes with an amplitude factor.
         """
         mass_ratio = parameters.get("mass_ratio")
         total_mass = parameters.get("total_mass", self.mass_factor)
@@ -563,7 +697,86 @@ class ExactGPSurrogate(WaveformSurrogate):
         points_warped[:, -1] = self.warping.warp(
             points_warped[:, -1], mass_ratio=points_warped[:, 0]
         )
-        return points_warped, times.numpy(), distance_factor
+        return points_warped, times.numpy(), distance_factor / mass_factor
+
+    def _latent_variance(self, model, points_warped: torch.Tensor, evaluate=None) -> torch.Tensor:
+        """Latent predictive variance at ``points_warped`` (unscaled).
+
+        When ``self.variance_grid`` is set, the request is larger than it, and
+        every point shares the same non-time inputs (one mass ratio — always the
+        case for a waveform), the variance is evaluated on ``variance_grid``
+        points uniform in *warped* time and cubic-interpolated back.  The GP
+        variance is a smooth function of warped time, so a grid of a few
+        thousand points reproduces it at any N while the exact cost is
+        O(N · n_train²).  The mean is unaffected.
+
+        ``evaluate(points) -> variance`` computes the exact latent variance
+        (default: ``model(points).variance``); the grid wraps whichever
+        evaluator is in use.
+        """
+        if evaluate is None:
+            evaluate = lambda p: model(p).variance
+        n = points_warped.shape[0]
+        grid = self.variance_grid
+        fixed = points_warped[:, :-1]
+        if (grid is None or n <= grid
+                or not bool(torch.all(fixed == fixed[:1]))):
+            return evaluate(points_warped)
+
+        from scipy.interpolate import CubicSpline
+
+        w = points_warped[:, -1]
+        w_grid = torch.linspace(float(w.min()), float(w.max()), int(grid),
+                                dtype=points_warped.dtype, device=points_warped.device)
+        coarse = torch.column_stack([fixed[:1].expand(int(grid), -1), w_grid])
+        var_grid = evaluate(coarse).cpu().numpy()
+        spline = CubicSpline(w_grid.cpu().numpy(), var_grid)
+        var = np.clip(spline(w.cpu().numpy()), 0.0, None)
+        return torch.as_tensor(var, dtype=points_warped.dtype, device=points_warped.device)
+
+    def calibrate_residual_variance(self, n_bins: int = 20) -> dict:
+        """Estimate the GP's own fit error as a function of warped time.
+
+        The predictive mean does not pass exactly through the training data:
+        the observation-noise term regularises the fit, and the resulting
+        misfit is concentrated where the target varies fastest (near merger).
+        The latent variance omits it, and the fitted homoscedastic noise is a
+        single constant, so neither describes it. Here the mean is evaluated
+        at the training inputs, the squared residuals are pooled over mass
+        ratio in ``n_bins`` quantile bins of warped time, and their mean is
+        stored as a log-variance profile per output. When set, it is added to
+        the predictive variance (a heteroscedastic, white term) by
+        :meth:`predict` and :meth:`_covariance_diag`.
+
+        Returns the profile, which is also stored as ``self.residual_profile``
+        and saved with the checkpoint.
+        """
+        models = self._get_predict_models()
+        profile = {}
+        for name, model in models.items():
+            x = model.train_inputs[0]
+            y = model.train_targets
+            with torch.no_grad(), gpytorch.settings.max_cholesky_size(self.cholesky_size):
+                mu = model(x).mean
+            w = x[:, -1].cpu().numpy()
+            r2 = ((y - mu) ** 2).cpu().numpy()
+            if not isinstance(n_bins, int) or isinstance(n_bins, bool) or not 1 <= n_bins <= len(w):
+                raise ValueError(f"n_bins must be an integer in [1, {len(w)}]")
+            bins = np.array_split(np.argsort(w, kind="stable"), n_bins)
+            centres = np.array([np.median(w[b]) for b in bins])
+            var = np.array([r2[b].mean() for b in bins])
+            profile[name] = {"w": centres, "logvar": np.log(np.maximum(var, 1e-300))}
+        self.residual_profile = profile
+        return profile
+
+    def _residual_variance(self, name: str, points_warped: torch.Tensor) -> torch.Tensor | None:
+        """Residual-variance profile at ``points_warped`` (model units), or None."""
+        prof = self.residual_profile
+        if prof is None:
+            return None
+        w = points_warped[:, -1].detach().cpu().numpy()
+        var = np.exp(np.interp(w, prof[name]["w"], prof[name]["logvar"]))
+        return torch.as_tensor(var, dtype=points_warped.dtype, device=points_warped.device)
 
     def _covariance_diag(self, parameters: dict) -> dict:
         """Per-polarisation diagonal predictive variance, without the mean.
@@ -589,7 +802,11 @@ class ExactGPSurrogate(WaveformSurrogate):
                     # `.variance` (LOVE, under fast_pred_var) computes only the
                     # diagonal — O(N·rank) — instead of forming the full N×N
                     # `.covariance_matrix` just to take its diagonal.
-                    diag = model(points_warped).variance.cpu().numpy()
+                    diag = self._latent_variance(model, points_warped)
+                    extra = self._residual_variance(pol_name, points_warped)
+                    if extra is not None:
+                        diag = diag + extra
+                    diag = diag.cpu().numpy()
             finally:
                 model.mean_module = saved_mean
             out[pol_name] = diag / self.output_scale**2 / distance_factor**2
@@ -684,11 +901,22 @@ class ExactGPSurrogate(WaveformSurrogate):
                 # uncertainty is the latent posterior covariance K_latent.
                 latent = model(points_warped)
                 mean = latent.mean.cpu()
+                extra = (self._residual_variance(pol_name, points_warped)
+                         if covariance != "none" else None)
                 if covariance == "full":
-                    cov = latent.covariance_matrix.cpu()
+                    cov = latent.covariance_matrix
+                    if extra is not None:
+                        cov = cov + torch.diag(extra)
+                    cov = cov.cpu()
                 elif covariance == "diagonal":
                     # Diagonal only — O(N·rank), no N×N matrix formed.
-                    var = latent.variance.cpu()
+                    if self.variance_grid is None:
+                        var = latent.variance
+                    else:
+                        var = self._latent_variance(model, points_warped)
+                    if extra is not None:
+                        var = var + extra
+                    var = var.cpu()
 
             data = (mean / scale).numpy()
             if covariance == "full":
@@ -775,6 +1003,7 @@ class ExactGPSurrogate(WaveformSurrogate):
                 name: model.state_dict()
                 for name, model in self.models.items()
             },
+            "residual_profile": self.residual_profile,
             "train_x": self._train_x_raw.cpu(),
             "train_y": {
                 name: model.train_y.cpu() for name, model in self.models.items()
@@ -810,6 +1039,8 @@ class ExactGPSurrogate(WaveformSurrogate):
             "q_floor_outputscale_min": self.q_floor_outputscale_min,
             "q_floor_outputscale_init": self.q_floor_outputscale_init,
             "q_warping": self.q_warping,
+            "envelope_knots": self.envelope_knots,
+            "q_envelope_knots": self.q_envelope_knots,
         }
         torch.save(checkpoint, path)
         logger.info(f"Saved checkpoint to {path} (heron {heron_version})")
@@ -882,6 +1113,8 @@ class ExactGPSurrogate(WaveformSurrogate):
             q_floor_outputscale_min=checkpoint.get("q_floor_outputscale_min", 0.05),
             q_floor_outputscale_init=checkpoint.get("q_floor_outputscale_init"),
             q_warping=checkpoint.get("q_warping"),
+            envelope_knots=checkpoint.get("envelope_knots", 0),
+            q_envelope_knots=checkpoint.get("q_envelope_knots", 0),
         )
 
         for name, state in checkpoint["model_states"].items():
@@ -895,6 +1128,7 @@ class ExactGPSurrogate(WaveformSurrogate):
             )
             instance.models[name].eval()
             instance.models[name].likelihood.eval()
+        instance.residual_profile = checkpoint.get("residual_profile")
 
         logger.info(f"Loaded checkpoint from {path}")
         return instance
