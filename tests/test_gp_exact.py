@@ -85,6 +85,14 @@ class TestExactGPSurrogate:
             type(model).__call__ = original
         assert seen == [True, True, False, False]  # plus, cross per call
 
+    def test_training_time_bounds(self, trained_model):
+        t0, t1 = trained_model.training_time_bounds({"mass_ratio": 0.7})
+        assert t0 == pytest.approx(-0.5, abs=1e-6)
+        assert t1 == pytest.approx(0.02, abs=1e-6)
+        # Evaluation times scale with total mass, so the window does too.
+        t0, t1 = trained_model.training_time_bounds({"mass_ratio": 0.7, "total_mass": 120.0})
+        assert (t0, t1) == pytest.approx((-1.0, 0.04), abs=1e-6)
+
     def test_predict_returns_waveform_dict(self, trained_model):
         params = {
             "mass_ratio": 0.7,
@@ -483,3 +491,203 @@ class TestCovarianceModes:
             np.testing.assert_allclose(
                 wf[pol].covariance, wf2[pol].covariance, rtol=1e-9, atol=1e-30
             )
+
+
+def test_training_time_bounds_interpolate_between_mass_ratios():
+    """Per-q supports differ; bounds interpolate linearly in q and clamp."""
+    xs, yp, yc = [], [], []
+    for q, start in ((0.4, -1.0), (0.8, -0.5)):
+        t = np.linspace(start, 0.02, 10)
+        xs.append(np.column_stack([np.full(10, q), t]))
+        yp.append(np.sin(t)); yc.append(np.cos(t))
+    model = ExactGPSurrogate(
+        train_x=torch.tensor(np.vstack(xs), dtype=torch.float32),
+        train_y_plus=torch.tensor(np.concatenate(yp), dtype=torch.float32),
+        train_y_cross=torch.tensor(np.concatenate(yc), dtype=torch.float32),
+        warping="chirp", output_scale=1.0, device="cpu",
+        total_mass=60.0, distance=100.0, training_iterations=1,
+    )
+    assert model.training_time_bounds({"mass_ratio": 0.6})[0] == pytest.approx(-0.75, abs=1e-6)
+    assert model.training_time_bounds({"mass_ratio": 0.1})[0] == pytest.approx(-1.0, abs=1e-6)
+    assert model.training_time_bounds({"mass_ratio": 0.9})[0] == pytest.approx(-0.5, abs=1e-6)
+
+
+class TestVarianceGrid:
+    """Coarse-grid diagonal variance reproduces the exact variance."""
+
+    @pytest.fixture(scope="class")
+    def model(self):
+        train_x, yp, yc = _make_synthetic_training_data(n_per_q=30, mass_ratios=(0.5, 1.0))
+        return ExactGPSurrogate(
+            train_x=train_x, train_y_plus=yp, train_y_cross=yc,
+            warping="chirp", nu=2.5, output_scale=1.0, device="cpu",
+            total_mass=60.0, distance=100.0, training_iterations=20,
+        )
+
+    def _both(self, model, params, grid):
+        model.variance_grid = None
+        exact = model.predict(params, covariance="diagonal")
+        model.variance_grid = grid
+        try:
+            coarse = model.predict(params, covariance="diagonal")
+            coarse_diag = model._covariance_diag(params)
+        finally:
+            model.variance_grid = None
+        return exact, coarse, coarse_diag
+
+    def test_matches_exact(self, model):
+        params = {"mass_ratio": 0.7, "times": np.linspace(-0.5, 0.02, 3000)}
+        exact, coarse, coarse_diag = self._both(model, params, grid=1000)
+        for pol in ("plus", "cross"):
+            ev, cv = exact[pol].variance, coarse[pol].variance
+            assert np.max(np.abs(cv - ev)) <= 1e-3 * np.max(ev)
+            np.testing.assert_allclose(coarse_diag[pol], cv, rtol=1e-12, atol=0)
+            # The mean is untouched.
+            np.testing.assert_array_equal(coarse[pol].data, exact[pol].data)
+
+    def test_small_requests_use_exact_path(self, model):
+        params = {"mass_ratio": 0.7, "times": np.linspace(-0.5, 0.02, 200)}
+        exact, coarse, _ = self._both(model, params, grid=1000)
+        for pol in ("plus", "cross"):
+            np.testing.assert_array_equal(coarse[pol].variance, exact[pol].variance)
+
+    def test_mean_only_skips_covariance_correction(self, model):
+        """Mean-only (and grid-variance) predictions must not pay for GPyTorch's
+        eager N x n_train x n_train predictive-covariance correction.
+
+        Before the fix each predict() ran one dense (N, n)@(n, n) matmul per
+        polarisation (2.3 s each at N=2048, n=6000), even for covariance="none".
+        """
+        n_train = model._train_x_raw.shape[0]
+        times = np.linspace(-0.5, 0.02, 400)
+        params = {"mass_ratio": 0.7, "times": times}
+
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class _Spy(TorchDispatchMode):
+            # Dispatch-level spy: sees the matmul however GPyTorch /
+            # linear_operator reaches it (``@``, ``torch.mm``, addmm, ...).
+            def __init__(self):
+                super().__init__()
+                self.seen = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func in (torch.ops.aten.mm.default, torch.ops.aten.matmul.default):
+                    a, b = args[0], args[1]
+                    if (a.dim() == 2 and b.dim() == 2
+                            and tuple(b.shape) == (n_train, n_train)
+                            and a.shape[0] == len(times)):
+                        self.seen.append(tuple(a.shape))
+                return func(*args, **(kwargs or {}))
+
+        def n_big_matmuls(covariance, grid):
+            model.variance_grid = grid
+            try:
+                with _Spy() as spy:
+                    model.predict(params, covariance=covariance)
+            finally:
+                model.variance_grid = None
+            return len(spy.seen)
+
+        assert n_big_matmuls("diagonal", None) > 0, "sanity: the exact-variance path should use the big matmul"
+        assert n_big_matmuls("none", None) == 0
+        assert n_big_matmuls("diagonal", 100) == 0
+
+    def test_mean_unchanged_by_skipping_covariance(self, model):
+        params = {"mass_ratio": 0.7, "times": np.linspace(-0.5, 0.02, 400)}
+        model.variance_grid = None
+        reference = model.predict(params, covariance="full")
+        mean_only = model.predict(params, covariance="none")
+        model.variance_grid = 100
+        try:
+            grid_diag = model.predict(params, covariance="diagonal")
+        finally:
+            model.variance_grid = None
+        for pol in ("plus", "cross"):
+            np.testing.assert_array_equal(mean_only[pol].data, reference[pol].data)
+            np.testing.assert_array_equal(grid_diag[pol].data, reference[pol].data)
+
+    def test_not_saved_in_checkpoint(self, model, tmp_path):
+        model.variance_grid = 512
+        try:
+            model.save(tmp_path / "m.pt")
+        finally:
+            model.variance_grid = None
+        assert ExactGPSurrogate.load(tmp_path / "m.pt").variance_grid is None
+
+
+def test_total_mass_scales_time_and_amplitude():
+    """h(t; M) = (M/M0) h(t M0/M; M0); variance scales by (M/M0)^2."""
+    train_x, yp, yc = _make_synthetic_training_data(n_per_q=30, mass_ratios=(0.5, 1.0))
+    model = ExactGPSurrogate(
+        train_x=train_x, train_y_plus=yp, train_y_cross=yc,
+        warping="chirp", nu=2.5, output_scale=1.0, device="cpu",
+        total_mass=60.0, distance=100.0, training_iterations=5,
+    )
+    t = np.linspace(-0.4, 0.02, 200)
+    s = 70.0 / 60.0
+    at_m = model.predict({"mass_ratio": 0.7, "total_mass": 70.0, "times": t * s},
+                         covariance="diagonal")
+    ref = model.predict({"mass_ratio": 0.7, "times": t}, covariance="diagonal")
+    for pol in ("plus", "cross"):
+        np.testing.assert_allclose(at_m[pol].data, s * ref[pol].data, rtol=1e-10, atol=0)
+        np.testing.assert_allclose(at_m[pol].variance, s**2 * ref[pol].variance,
+                                   rtol=1e-10, atol=0)
+    diag = model._covariance_diag({"mass_ratio": 0.7, "total_mass": 70.0, "times": t * s})
+    np.testing.assert_allclose(diag["plus"], s**2 * ref["plus"].variance, rtol=1e-8)
+
+
+class TestResidualVariance:
+    @pytest.fixture(scope="class")
+    def model(self):
+        train_x, yp, yc = _make_synthetic_training_data(n_per_q=40, mass_ratios=(0.5, 0.75, 1.0))
+        return ExactGPSurrogate(
+            train_x=train_x, train_y_plus=yp, train_y_cross=yc,
+            warping="chirp", nu=2.5, output_scale=1.0, device="cpu",
+            total_mass=60.0, distance=100.0, training_iterations=10,
+        )
+
+    def test_profile_matches_training_residuals(self, model):
+        prof = model.calibrate_residual_variance(n_bins=8)
+        try:
+            for name, gp in model._get_predict_models().items():
+                x, y = gp.train_inputs[0], gp.train_targets
+                with torch.no_grad():
+                    r2 = ((y - gp(x).mean) ** 2).numpy()
+                # Pooled mean of the binned variances == overall mean residual^2
+                # up to bin-size weighting (quantile bins are ~equal-sized).
+                assert np.mean(np.exp(prof[name]["logvar"])) == pytest.approx(r2.mean(), rel=0.05)
+        finally:
+            model.residual_profile = None
+
+    def test_added_to_variance_not_mean(self, model):
+        params = {"mass_ratio": 0.7, "times": np.linspace(-0.5, 0.02, 300)}
+        base = model.predict(params, covariance="diagonal")
+        full0 = model.predict(params, covariance="full")
+        model.calibrate_residual_variance(n_bins=8)
+        try:
+            cal = model.predict(params, covariance="diagonal")
+            full1 = model.predict(params, covariance="full")
+            diag1 = model._covariance_diag(params)
+        finally:
+            model.residual_profile = None
+        for pol in ("plus", "cross"):
+            np.testing.assert_array_equal(cal[pol].data, base[pol].data)
+            extra = cal[pol].variance - base[pol].variance
+            scale = np.max(extra)
+            assert scale > 0 and np.all(extra >= -1e-9 * scale)
+            np.testing.assert_allclose(diag1[pol], cal[pol].variance, rtol=1e-8)
+            np.testing.assert_allclose(np.diag(full1[pol].covariance - full0[pol].covariance),
+                                       extra, rtol=0, atol=1e-6 * scale)
+
+    def test_saved_and_loaded(self, model, tmp_path):
+        model.calibrate_residual_variance(n_bins=8)
+        try:
+            model.save(tmp_path / "m.pt")
+            loaded = ExactGPSurrogate.load(tmp_path / "m.pt")
+        finally:
+            model.residual_profile = None
+        assert loaded.residual_profile is not None
+        np.testing.assert_allclose(loaded.residual_profile["plus"]["logvar"],
+                                   model.calibrate_residual_variance(n_bins=8)["plus"]["logvar"])
+        model.residual_profile = None

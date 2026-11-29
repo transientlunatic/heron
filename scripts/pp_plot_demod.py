@@ -15,6 +15,14 @@ surrogate template mu(q,tc) and covariance K(q,tc) are DATA-INDEPENDENT, so
 the (expensive, LAL-backed) grid of predicts is computed ONCE and every
 injection's likelihood is then just batched linear algebra against it.
 
+The with-K covariance is treated as in ``NetworkLikelihood``: the diagonal
+variance is tapered to zero outside the surrogate's training time window and
+band-limited as ``P diag(v) P^T``. ``--compare-k-treatments`` also evaluates
+the untapered and the unprojected (``C + diag(v)``) forms on the same
+injections. The unprojected form was this script's behaviour until 2026-11-28:
+its white sub-f_low power overlaps C's jitter-floored null space and adds a
+spurious, parameter-dependent term to ln det(C+K).
+
 Both the with-K (GP-marginalised) and no-K (matched-filter) posteriors are
 produced, so the plot shows directly whether marginalising over the surrogate
 covariance K keeps coverage calibrated -- the coverage analogue of the
@@ -48,6 +56,7 @@ import matplotlib.pyplot as plt
 from heron.evaluation.psd import aligo_design_psd
 from heron.noise import noise_covariance
 from heron.detector import antenna_patterns, project_waveform
+from heron.inference.projection import variance_window
 from heron.train import _get_approximant
 
 
@@ -79,6 +88,13 @@ def _hp_filter(x, mask, n):
     xf = np.fft.rfft(x)
     xf[~mask] = 0.0
     return np.fft.irfft(xf, n=n)
+
+
+def _projection_matrix(mask, n):
+    """The N x N high-pass projector P implemented by ``_hp_filter``."""
+    f = np.fft.rfft(np.eye(n), axis=0)
+    f[~mask, :] = 0.0
+    return np.fft.irfft(f, n=n, axis=0)
 
 
 def _surrogate_projected(surrogate, q, t_rel, fp, fc, distance):
@@ -133,12 +149,20 @@ def run_batch(args):
     t0 = time.time()
     mu_grid = np.empty((n_grid, n))
     kdiag_grid = np.empty((n_grid, n))
+    window_grid = np.ones((n_grid, n))
+    bounds_fn = getattr(surrogate, "training_time_bounds", None)
+    taper_on = args.variance_taper > 0 and bounds_fn is not None
     g = 0
     for qi in q_grid:
         for tcj in tc_grid:
             mu, kdiag = _surrogate_projected(surrogate, qi, times - tcj, fp, fc, args.distance)
             mu_grid[g] = _hp_filter(mu, mask, n)
             kdiag_grid[g] = kdiag
+            if taper_on:
+                bounds = bounds_fn({"mass_ratio": float(qi)})
+                if bounds is not None:
+                    window_grid[g] = variance_window(
+                        times - tcj, bounds, args.variance_taper)
             g += 1
     print(f"  templates precomputed in {time.time()-t0:.0f}s", flush=True)
 
@@ -187,26 +211,42 @@ def run_batch(args):
     cross = zC_d.T @ zC_mu                     # (M, G)
     logL_nok = -0.5 * (dd[:, None] + mm[None, :] - 2.0 * cross)  # (M, G)
 
-    # with-K: per grid point, M_g = C + diag(K_g); factor once, solve all inj.
-    logL_withk = torch.empty_like(logL_nok)
-    eye = torch.eye(n, dtype=torch.float64, device=device)
+    # with-K: per grid point, factor C + K_g once and solve all injections.
+    P = torch.as_tensor(_projection_matrix(mask, n), dtype=torch.float64, device=device)
+    window_t = torch.as_tensor(window_grid, dtype=torch.float64, device=device)
+    treatments = ["withk"]
+    if args.compare_k_treatments:
+        treatments += ["withk_notaper", "withk_raw"]
+    logL = {name: torch.empty_like(logL_nok) for name in treatments}
     for gi in range(n_grid):
-        Mg = C_t + kdiag_t[gi][:, None] * eye
-        Lg = torch.linalg.cholesky(Mg)
-        logdet = 2.0 * torch.log(torch.diagonal(Lg)).sum()
         resid = data_t - mu_t[gi]                     # (M, N)
-        z = torch.linalg.solve_triangular(Lg, resid.T, upper=False)  # (N, M)
-        logL_withk[:, gi] = -0.5 * (z**2).sum(0) - 0.5 * logdet
+        for name in treatments:
+            var = kdiag_t[gi].clamp_min(0.0)
+            if name == "withk":
+                var = var * window_t[gi]
+            if name == "withk_raw":
+                Mg = C_t + torch.diag(var)
+            else:
+                B = P * var.sqrt()[None, :]           # P diag(sqrt(var))
+                Mg = C_t + B @ B.T
+            Lg = torch.linalg.cholesky(Mg)
+            logdet = 2.0 * torch.log(torch.diagonal(Lg)).sum()
+            z = torch.linalg.solve_triangular(Lg, resid.T, upper=False)  # (N, M)
+            logL[name][:, gi] = -0.5 * (z**2).sum(0) - 0.5 * logdet
 
-    logL_nok = logL_nok.cpu().numpy().reshape(args.n_injections, args.n_q, args.n_tc)
-    logL_withk = logL_withk.cpu().numpy().reshape(args.n_injections, args.n_q, args.n_tc)
+    shape = (args.n_injections, args.n_q, args.n_tc)
+    logL["nok"] = logL_nok
+    logL = {name: v.cpu().numpy().reshape(shape) for name, v in logL.items()}
 
-    cl = {k: np.empty(args.n_injections) for k in ("q_nok", "tc_nok", "q_withk", "tc_withk")}
-    for i in range(args.n_injections):
-        cq, ctc = _credible_level(logL_nok[i], q_grid, tc_grid, q_true[i], tc_true[i])
-        cl["q_nok"][i], cl["tc_nok"][i] = cq, ctc
-        cq, ctc = _credible_level(logL_withk[i], q_grid, tc_grid, q_true[i], tc_true[i])
-        cl["q_withk"][i], cl["tc_withk"][i] = cq, ctc
+    cl = {}
+    for name, grid in logL.items():
+        cq = np.empty(args.n_injections)
+        ctc = np.empty(args.n_injections)
+        for i in range(args.n_injections):
+            cq[i], ctc[i] = _credible_level(grid[i], q_grid, tc_grid, q_true[i], tc_true[i])
+        cl[f"q_{name}"], cl[f"tc_{name}"] = cq, ctc
+        if args.compare_k_treatments:
+            print(f"  {name:14s} KS p: q = {_ks_p(cq):.3f}, tc = {_ks_p(ctc):.3f}")
 
     print(f"  median SNR = {np.median(snrs):.1f}  (range {snrs.min():.1f}-{snrs.max():.1f})")
     np.savez(args.output, q_true=q_true, tc_true=tc_true, snr=snrs, **cl)
@@ -277,6 +317,12 @@ def main():
     ap.add_argument("--sample-rate", type=float, default=512.0)
     ap.add_argument("--duration", type=float, default=0.5)
     ap.add_argument("--detector", default="H1")
+    ap.add_argument("--variance-taper", type=float, default=0.02,
+                    help="Roll-off (s) of the out-of-training-window variance "
+                         "taper; 0 disables (NetworkLikelihood default: 0.02).")
+    ap.add_argument("--compare-k-treatments", action="store_true",
+                    help="Also evaluate with-K untapered and unprojected "
+                         "(the pre-2026-11-28 form) on the same injections.")
     ap.add_argument("--n-q", type=int, default=180)
     ap.add_argument("--n-tc", type=int, default=41)
     ap.add_argument("--seed", type=int, default=0)

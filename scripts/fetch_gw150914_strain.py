@@ -9,6 +9,26 @@ segment ingestion + windowing" gap flagged in the GW150914 / heron recovery
 task — a prerequisite for, not the same as, the full GW150914 recovery run
 (that also needs the total-mass rescaling check, still unvalidated).
 
+**Default (duration, sample_rate) are deliberately small, not GWOSC's
+native scale.** ``NetworkLikelihood`` does dense O(N^3) work *per detector,
+per likelihood call* (re-whitening the GP covariance K against the fixed
+noise covariance C, since K depends on theta) -- a real 4s/4096Hz segment
+(N~16384) hangs for many CPU-minutes per call, intractable for a
+nested-sampling run. A direct matched-filter check (real H1 BayesWave PSD,
+IMRPhenomD at q=0.8/M=65) shows essentially all the recoverable SNR sits
+within the last ~0.3s before merger (98.5% by 0.1s, ~100% by 0.3s) -- GW150914
+really is a short signal, the usual 4s frequency-domain convention is not a
+floor this time-domain likelihood needs. The defaults below give
+duration=1.0s, post_trigger_duration=0.3s (0.7s before / 0.3s after the
+nominal trigger -- margin for an uncertain tc, not just the bare signal
+support) and roll_off=0.05s (small on purpose: at this duration the default
+roll_off=0.4s in heron.inference.strain would taper the *entire* segment,
+including the merger itself -- see taper_strain's warning). That lands
+N=1024 at sample_rate=1024Hz, ~8x cheaper than the N=2048 configuration
+already validated to run in under two minutes on CPU.
+(Those cost figures predate the ``linalg="stationary"`` solver, now the
+default, which avoids the dense per-call factorisation.)
+
 Usage::
 
     python scripts/fetch_gw150914_strain.py
@@ -70,13 +90,14 @@ def load_strain(path: str) -> tuple[np.ndarray, np.ndarray]:
         return np.asarray(f["strain"]), np.asarray(f["times"])
 
 
-def sanity_check(strain_paths: dict[str, str], psd_dir: str, checkpoint: str) -> None:
+def sanity_check(strain_paths: dict[str, str], psd_dir: str, checkpoint: str,
+                 roll_off: float) -> None:
     """Wire the ingested strain into NetworkLikelihood and confirm it runs.
 
     Deliberately NOT a GW150914 recovery: the checkpoint is trained at
     total_mass=60 and this evaluates it near GW150914's approximate total
-    mass (~65) via the surrogate's total-mass rescaling, which the "GW150914
-    / heron recovery" task explicitly flags as implemented-but-unvalidated.
+    mass (~65) via the surrogate's total-mass rescaling (time stretch and
+    amplitude, see PR #68).
     Sky location/psi below are the codebase's generic placeholder values
     (same as scripts/network_injection_ns.py's build_truth), not GW150914's
     real sky position. This only checks that real strain + real PSDs +
@@ -102,6 +123,7 @@ def sanity_check(strain_paths: dict[str, str], psd_dir: str, checkpoint: str) ->
     like = NetworkLikelihood(
         data=data, times=times, detectors=detectors, surrogate=surrogate,
         use_waveform_uncertainty=False,  # matched-filter: cheapest sane check
+        data_taper=roll_off,  # the model sees the same Tukey window as the data
     )
 
     base = {
@@ -122,11 +144,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--detectors", default="H1,L1")
     parser.add_argument("--trigger-time", type=float, default=GW150914_GPS)
-    parser.add_argument("--duration", type=float, default=4.0)
-    parser.add_argument("--post-trigger-duration", type=float, default=2.0)
-    parser.add_argument("--sample-rate", type=float, default=4096.0)
+    parser.add_argument("--duration", type=float, default=1.0)
+    parser.add_argument("--post-trigger-duration", type=float, default=0.3)
+    parser.add_argument("--sample-rate", type=float, default=1024.0)
     parser.add_argument("--f-low", type=float, default=20.0)
-    parser.add_argument("--roll-off", type=float, default=0.4)
+    parser.add_argument("--roll-off", type=float, default=0.05)
     parser.add_argument("--outdir", default=os.path.join("data", "strain", "GW150914"))
     parser.add_argument("--psd-dir", default=os.path.join("data", "psds", "GW150914"))
     parser.add_argument(
@@ -148,7 +170,7 @@ def main():
     )
 
     if args.sanity_check:
-        sanity_check(written, args.psd_dir, args.checkpoint)
+        sanity_check(written, args.psd_dir, args.checkpoint, args.roll_off)
 
 
 if __name__ == "__main__":
