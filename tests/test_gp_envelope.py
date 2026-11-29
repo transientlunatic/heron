@@ -9,6 +9,13 @@ from heron.models.gp.kernels import TimeEnvelope
 
 from test_gp_delta import _make_models, _make_training_data
 
+# The toy targets are smooth and noise-free, and training is float32. L-BFGS
+# then drives the outputscale far above the target variance while the noise sits
+# on its floor, until rounding in K exceeds the noise and Cholesky fails. At
+# the default floor (1e-6) or 1e-3 whether that happens depends on the platform.
+# 1e-2 is the value the demod training configuration uses.
+NOISE_FLOOR_REL = 1e-2
+
 
 def test_envelope_is_piecewise_linear_in_log_and_flat_outside():
     t = torch.linspace(0.0, 1.0, 101, dtype=torch.float64)
@@ -38,6 +45,7 @@ def _make(knots, iterations=25):
         warping="chirp", nu=2.5, output_scale=1.0, device="cpu",
         total_mass=60.0, distance=100.0, training_iterations=iterations,
         amplitude_normalise=True, envelope_knots=knots,
+        noise_floor_rel=NOISE_FLOOR_REL,
     )
     return reference, surrogate
 
@@ -77,6 +85,25 @@ def test_kernel_and_noise_scale_with_envelope(trained):
         env.log_s.copy_(saved)
     np.testing.assert_allclose(k1.numpy(), (sv[:, None] * k0 * sv[None, :]).numpy(), rtol=1e-8)
     np.testing.assert_allclose(n1.numpy(), (n0 * sv**2).numpy(), rtol=1e-8)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "Known bug: the envelope never reaches the noise in training or prediction. "
+    "_train() calls the MLL without the inputs, and GPyTorch's prediction path "
+    "passes them to EnvelopeNoise as a list, which it ignores. Fixing this changes "
+    "the predictions of existing checkpoints, so it needs a versioned change."))
+def test_prediction_uses_envelope_scaled_noise(trained):
+    _, s = trained
+    m = s._gp._get_predict_models()["plus"]
+    env = _kernel_envelope(m)
+    with torch.no_grad():
+        # What GPyTorch's prediction strategy does: likelihood(prior, train_inputs)
+        # with train_inputs a list.
+        prior = m.forward(*m.train_inputs)
+        noise = (m.likelihood(prior, list(m.train_inputs)).covariance_matrix.diagonal()
+                 - prior.covariance_matrix.diagonal())
+        expected = m.likelihood.noise * env(m.train_x[:, -1].double()) ** 2
+    np.testing.assert_allclose(noise.numpy(), expected.numpy(), rtol=1e-3)
 
 
 def test_training_moves_envelope_and_roundtrips(trained, tmp_path):
@@ -157,6 +184,7 @@ def test_q_envelope_scales_kernel_by_parameter_and_roundtrips(tmp_path):
         warping="chirp", nu=2.5, output_scale=1.0, device="cpu",
         total_mass=60.0, distance=100.0, training_iterations=5,
         amplitude_normalise=True, envelope_knots=5, q_envelope_knots=4,
+        noise_floor_rel=NOISE_FLOOR_REL,
     )
     m = s._gp.models["plus"]
     kern = m.covar_module.base_kernel
@@ -182,6 +210,7 @@ def test_demod_with_eta_q_warping_trains_and_roundtrips(tmp_path):
         warping="chirp", nu=2.5, output_scale=1.0, device="cpu",
         total_mass=60.0, distance=100.0, training_iterations=3,
         amplitude_normalise=True, envelope_knots=5, q_warping="eta", ls_min_q=0.01,
+        noise_floor_rel=NOISE_FLOOR_REL,
     )
     s.save(tmp_path / "w.pt")
     loaded = DemodGPSurrogate.load(tmp_path / "w.pt", device="cpu", base_approximant=reference)

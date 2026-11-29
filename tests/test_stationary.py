@@ -51,7 +51,10 @@ class TestStationaryNoise:
 
     def test_log_det(self, setup):
         _, logdet = np.linalg.slogdet(setup["C"])
-        assert setup["noise"].log_det() == pytest.approx(logdet, rel=1e-10)
+        # The dense matrix only fixes log|C| to a few 1e-10 relative: cond(C)
+        # is ~2e9 (jitter-level sub-f_low eigenvalues), and a 1-ulp change to
+        # its entries moves slogdet by ~3e-10.
+        assert setup["noise"].log_det() == pytest.approx(logdet, rel=1e-9)
 
     def test_highpass_matches_fft_mask(self, setup):
         x = setup["rng"].standard_normal(N)
