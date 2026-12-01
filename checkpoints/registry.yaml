@@ -4,7 +4,7 @@
 # status: frozen | variant | scratch.   Unknown provenance is null, not guessed.
 checkpoints:
   - name: dense30_demod_env28u_eta
-    status: frozen            # treated as the paper's frozen model (Daniel, 2026-11-14)
+    status: variant           # paper's frozen model 2026-11-14 to 2026-12-01; GW150914 runs A-C used it
     sha256: 3feffb4e269e62564038462f32b971eb295ce9a4da02de2f974f56d91b1b94ff
     model_class: DemodGPSurrogate
     canonical_path: /scratch/wiay/daniel/heron-frozen/phenomd_nonspinning_dense30_demod_env28u_eta.pt
@@ -54,10 +54,17 @@ checkpoints:
     recipe: as the frozen model's, with --envelope-noise scaled
     tasks: ["#799"]
   - name: env28u_eta_retrain_scaled_prof
-    status: variant           # passes the #799 selection rule; not yet frozen (PP not run)
+    status: frozen            # the paper's frozen model (Daniel, 2026-12-01)
     sha256: 8709dc2d60fbe98695293eae6d81b9e52e90cc0b4de5f80396d89931540490f6
     model_class: DemodGPSurrogate
-    canonical_path: /scratch/wiay/daniel/heron-frozen/retrain_798/models/demod_env28u_eta_retrain_scaled_prof.pt
+    canonical_path: /home/daniel/heron-frozen-models/phenomd_nonspinning_dense30_demod_env28u_eta_scaled_prof.pt
+    scratch_path: /scratch/wiay/daniel/heron-frozen/phenomd_nonspinning_dense30_demod_env28u_eta_scaled_prof.pt
+    original_path: /scratch/wiay/daniel/heron-frozen/retrain_798/models/demod_env28u_eta_retrain_scaled_prof.pt
+    # Needs code with envelope_noise support: older code silently predicts it
+    # with flat noise.
+    checks: >-
+      manager #799: passes the pre-agreed selection rule; PP with-K KS p 0.39-0.58
+      (SNR ~20, ~24); R_w merger 0.65-2.16, inspiral 0.11-0.28 over q 0.45-1.0
     trained: 2026-12-01
     training_commit: a5a062a
     envelope_noise: scaled
