@@ -14,6 +14,13 @@ checkpoints:
     training_config: null     # TODO
     training_data: null       # TODO: dense30 data h5 hash
     envelope_noise: flat      # trained and predicts with constant noise despite its envelope
+    # Recipe recovered 2026-12-01: reproduces hyperparameters to 4-5 figures,
+    # means to 6e-7 of peak and variances to 0.05% (6 q). The original training
+    # commit is still unknown.
+    recipe: >-
+      scripts/retrain_from_checkpoint.py <this checkpoint> <out>
+      --envelope-noise flat --iterations 200 (data and settings embedded in the
+      checkpoint; L-BFGS; envelope_smoothness 1e-3), heron a5a062a
     tasks: ["#129 Heron Inference Paper", "#377 D1 freeze"]
   - name: dense30_demod_env28u_eta_qenv
     status: variant
@@ -27,3 +34,35 @@ checkpoints:
     original_path: /home/daniel/heron-keops-bench/phenomd_nonspinning_dense30_demod.pt
     trained: 2026-07-27
     tasks: ["#129 Heron Inference Paper", "#396"]
+  - name: env28u_eta_retrain_flat
+    status: scratch           # control: reproduces the frozen model
+    sha256: 8f2d0253a33491e414ed220ed801cb8e3145b1aba1c7d908e8c9c6398b3e71f9
+    model_class: DemodGPSurrogate
+    canonical_path: /scratch/wiay/daniel/heron-frozen/retrain_798/models/demod_env28u_eta_retrain_flat.pt
+    trained: 2026-12-01
+    training_commit: a5a062a
+    envelope_noise: flat
+    tasks: ["#799"]
+  - name: env28u_eta_retrain_scaled
+    status: variant           # rejected: merger R_w 16-28 (manager #799 rule)
+    sha256: 08a197c6d71de0de1a42b9c19c2eaa67d264e31e2b7507ca3b68c4adf6d00ee5
+    model_class: DemodGPSurrogate
+    canonical_path: /scratch/wiay/daniel/heron-frozen/retrain_798/models/demod_env28u_eta_retrain_scaled.pt
+    trained: 2026-12-01
+    training_commit: a5a062a
+    envelope_noise: scaled
+    recipe: as the frozen model's, with --envelope-noise scaled
+    tasks: ["#799"]
+  - name: env28u_eta_retrain_scaled_prof
+    status: variant           # passes the #799 selection rule; not yet frozen (PP not run)
+    sha256: 8709dc2d60fbe98695293eae6d81b9e52e90cc0b4de5f80396d89931540490f6
+    model_class: DemodGPSurrogate
+    canonical_path: /scratch/wiay/daniel/heron-frozen/retrain_798/models/demod_env28u_eta_retrain_scaled_prof.pt
+    trained: 2026-12-01
+    training_commit: a5a062a
+    envelope_noise: scaled
+    recipe: >-
+      env28u_eta_retrain_scaled, then DemodGPSurrogate.calibrate_residual_variance(n_bins=20)
+      and save (run on a laptop GPU; see the provenance file beside the checkpoint)
+    tasks: ["#799", "#377"]
+
