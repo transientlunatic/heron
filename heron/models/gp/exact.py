@@ -70,6 +70,7 @@ class _ExactGPModel(gpytorch.models.ExactGP):
         q_warping: str | None = None,
         envelope_knots: int = 0,
         q_envelope_knots: int = 0,
+        envelope_noise: str = "scaled",
     ):
         import math
         from gpytorch.priors import LogNormalPrior
@@ -240,15 +241,16 @@ class _ExactGPModel(gpytorch.models.ExactGP):
         for k in kernels[1:]:
             product_kernel = product_kernel * k
         if envelope_knots:
-            # Learned amplitude envelope s(t) shared by kernel and noise:
-            # k = s(t)s(t')k0, noise = sigma^2 s(t)^2 (see TimeEnvelope).
+            # Learned amplitude envelope s(t): k = s(t)s(t')k0, and noise
+            # sigma^2 s(t)^2 if envelope_noise == "scaled", else flat sigma^2.
             envelope = TimeEnvelope(train_x[:, -1], envelope_knots)
             q_envelope = (
                 TimeEnvelope(train_x[:, 0], q_envelope_knots, max_log=3.0) if q_envelope_knots else None
             )
             product_kernel = EnvelopeKernel(product_kernel, envelope, q_envelope)
             self.likelihood.noise_covar = EnvelopeNoise(
-                envelope, q_envelope, noise_constraint=gpytorch.constraints.GreaterThan(noise_floor),
+                envelope, q_envelope, scale=envelope_noise == "scaled",
+                noise_constraint=gpytorch.constraints.GreaterThan(noise_floor),
             )
         self.covar_module = gpytorch.kernels.ScaleKernel(product_kernel)
 
@@ -337,6 +339,7 @@ class ExactGPSurrogate(WaveformSurrogate):
         q_envelope_knots: int = 0,
         envelope_smoothness: float = 1e-3,
         objective: str = "mll",
+        envelope_noise: str = "scaled",
     ):
         self._device = torch.device(device)
         self.output_scale = output_scale
@@ -365,6 +368,11 @@ class ExactGPSurrogate(WaveformSurrogate):
         self.envelope_knots = int(envelope_knots)
         self.q_envelope_knots = int(q_envelope_knots)
         self.envelope_smoothness = float(envelope_smoothness)
+        if envelope_noise not in ("scaled", "flat"):
+            raise ValueError(
+                f"envelope_noise must be 'scaled' or 'flat'; got {envelope_noise!r}"
+            )
+        self.envelope_noise = envelope_noise
         if objective not in ("mll", "loo"):
             raise ValueError("objective must be 'mll' or 'loo'")
         self.objective = objective
@@ -420,6 +428,7 @@ class ExactGPSurrogate(WaveformSurrogate):
                 q_warping=q_warping,
                 envelope_knots=self.envelope_knots,
                 q_envelope_knots=self.q_envelope_knots,
+                envelope_noise=self.envelope_noise,
             ).to(self._device)
             model.likelihood.to(self._device)
             self.models[name] = model
@@ -559,7 +568,7 @@ class ExactGPSurrogate(WaveformSurrogate):
                         if self.objective == "loo":
                             loss = self._block_loo_nll(model, output)
                         else:
-                            loss = -mll(output, model.train_y)
+                            loss = -mll(output, model.train_y, *model.train_inputs)
                     for module in model.modules():
                         if isinstance(module, TimeEnvelope):
                             loss = loss + self.envelope_smoothness * module.roughness()
@@ -591,7 +600,7 @@ class ExactGPSurrogate(WaveformSurrogate):
                     opt.zero_grad()
                     with cholesky_ctx:
                         output = model(model.train_x)
-                        loss = -mll(output, model.train_y)
+                        loss = -mll(output, model.train_y, *model.train_inputs)
                     loss.backward()
                     opt.step()
                     loss_val = float(loss.item())
@@ -1053,6 +1062,7 @@ class ExactGPSurrogate(WaveformSurrogate):
             "q_warping": self.q_warping,
             "envelope_knots": self.envelope_knots,
             "q_envelope_knots": self.q_envelope_knots,
+            "envelope_noise": self.envelope_noise,
         }
         torch.save(checkpoint, path)
         logger.info(f"Saved checkpoint to {path} (heron {heron_version})")
@@ -1127,6 +1137,9 @@ class ExactGPSurrogate(WaveformSurrogate):
             q_warping=checkpoint.get("q_warping"),
             envelope_knots=checkpoint.get("envelope_knots", 0),
             q_envelope_knots=checkpoint.get("q_envelope_knots", 0),
+            # Checkpoints without the key were trained, and predicted, with
+            # flat noise whatever their envelope.
+            envelope_noise=checkpoint.get("envelope_noise", "flat"),
         )
 
         for name, state in checkpoint["model_states"].items():
