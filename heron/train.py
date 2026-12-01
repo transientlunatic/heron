@@ -21,6 +21,7 @@ import torch
 
 from heron.models.warping import get_warping
 from heron.training.dataset import TrainingSet
+from heron.training.sampling import sample_uniform_in_warped_time
 from heron.utils import load_yaml
 
 logger = logging.getLogger("heron.train")
@@ -208,19 +209,9 @@ def _sample_waveform_at_q(q, approximant, warping, total_mass, distance,
     plus_strain = waveform["plus"].data
     cross_strain = waveform["cross"].data
 
-    # Sample uniformly in warped space
-    times_tensor = torch.tensor(times, dtype=torch.float32)
-    warped_times = warping.warp(times_tensor, mass_ratio=q).numpy()
-
-    uniform_warped = np.linspace(warped_times[0], warped_times[-1], n_samples)
-    plus_sampled = np.interp(uniform_warped, warped_times, plus_strain)
-    cross_sampled = np.interp(uniform_warped, warped_times, cross_strain)
-
-    physical_times = warping.unwarp(
-        torch.tensor(uniform_warped, dtype=torch.float32), mass_ratio=q
-    ).numpy()
-
-    return physical_times, plus_sampled, cross_sampled
+    return sample_uniform_in_warped_time(
+        times, plus_strain, cross_strain, warping, n_samples, mass_ratio=q
+    )
 
 
 def generate_training_data_fixed(settings: dict) -> TrainingSet:

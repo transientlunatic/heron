@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from .dataset import TrainingSet
-from .sampling import sobol_sample
+from .sampling import sample_uniform_in_warped_time, sobol_sample
 from ..models.warping import TimeWarping
 
 logger = logging.getLogger("heron.training.active")
@@ -58,19 +58,9 @@ def generate_waveform_at_params(
     plus_strain = waveform["plus"].data
     cross_strain = waveform["cross"].data
 
-    # Sample uniformly in warped space
-    times_tensor = torch.tensor(times, dtype=torch.float32)
-    warped_times = warping.warp(times_tensor).numpy()
-
-    uniform_warped = np.linspace(warped_times[0], warped_times[-1], n_time_samples)
-    plus_sampled = np.interp(uniform_warped, warped_times, plus_strain)
-    cross_sampled = np.interp(uniform_warped, warped_times, cross_strain)
-
-    physical_times = warping.unwarp(
-        torch.tensor(uniform_warped, dtype=torch.float32)
-    ).numpy()
-
-    return physical_times, plus_sampled, cross_sampled
+    return sample_uniform_in_warped_time(
+        times, plus_strain, cross_strain, warping, n_time_samples
+    )
 
 
 def generate_initial_training_set(
