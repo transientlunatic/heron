@@ -54,6 +54,9 @@ def main():
                     help="Knots of a learned outputscale Q(q) over mass ratio (needs --envelope-knots).")
     ap.add_argument("--envelope-smoothness", type=float, default=1e-3,
                     help="Weight of the roughness penalty on the envelope log-scale knots.")
+    ap.add_argument("--envelope-noise", choices=("scaled", "flat"), default="scaled",
+                    help="Observation noise with an envelope: sigma^2 s(t)^2, or constant "
+                         "(the behaviour of checkpoints trained before this option).")
     ap.add_argument("--objective", choices=("mll", "loo"), default="mll",
                     help="Hyperparameter objective: marginal likelihood or leave-one-mass-ratio-out predictive likelihood.")
     ap.add_argument("--mismatch-scan", action="store_true",
@@ -107,6 +110,7 @@ def main():
         amp_floor_rel=args.amp_floor_rel,
         envelope_knots=args.envelope_knots,
         q_envelope_knots=args.q_envelope_knots,
+        envelope_noise=args.envelope_noise,
         q_warping=args.q_warping,
         envelope_smoothness=args.envelope_smoothness,
         objective=args.objective,

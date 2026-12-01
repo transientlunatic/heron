@@ -388,18 +388,37 @@ class EnvelopeKernel(gpytorch.kernels.Kernel):
 
 
 class EnvelopeNoise(gpytorch.likelihoods.noise_models.HomoskedasticNoise):
-    """Observation noise sigma^2 s(t)^2, sharing the kernel's envelope so the
-    signal-to-noise ratio is stationary."""
+    """Observation noise that can share the kernel's envelope.
 
-    def __init__(self, envelope: TimeEnvelope, q_envelope: TimeEnvelope | None = None, **kwargs):
+    ``scale=True``: noise sigma^2 s(t)^2, so the signal-to-noise ratio is
+    stationary. This needs the training inputs, and raises without them.
+
+    ``scale=False``: flat noise sigma^2. This is how every model with an
+    envelope behaved before ``envelope_noise`` was recorded in checkpoints (the
+    inputs never reached this module). The envelopes stay registered here so
+    that state dicts have the same keys in both modes.
+    """
+
+    def __init__(self, envelope: TimeEnvelope, q_envelope: TimeEnvelope | None = None,
+                 scale: bool = True, **kwargs):
         super().__init__(**kwargs)
         self.envelope = envelope
         self.q_envelope = q_envelope
+        self.scale = bool(scale)
 
     def forward(self, *params, shape=None, **kwargs):
         base = super().forward(*params, shape=shape, **kwargs)
-        x = params[0] if params else None
-        if x is None or not torch.is_tensor(x) or "noise" in kwargs:
+        if not self.scale or "noise" in kwargs:
             return base
+        x = params[0] if params else None
+        # GPyTorch's exact-prediction strategy passes the training inputs as a
+        # list: likelihood(train_prior_dist, train_inputs).
+        if isinstance(x, (list, tuple)):
+            x = x[0] if x else None
+        if not torch.is_tensor(x):
+            raise RuntimeError(
+                "EnvelopeNoise(scale=True) needs the inputs to evaluate the envelope; "
+                "call likelihood(f, inputs) or mll(output, target, inputs)."
+            )
         s = _scale(self.envelope, self.q_envelope, x)
         return DiagLinearOperator(base.diagonal(dim1=-1, dim2=-2) * s**2)
