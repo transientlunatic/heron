@@ -13,6 +13,7 @@ checkpoints:
     training_commit: null     # TODO: not recoverable from disk; fill in from the training log
     training_config: null     # TODO
     training_data: null       # TODO: dense30 data h5 hash
+    envelope_noise: flat      # trained and predicts with constant noise despite its envelope
     tasks: ["#129 Heron Inference Paper", "#377 D1 freeze"]
   - name: dense30_demod_env28u_eta_qenv
     status: variant
