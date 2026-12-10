@@ -132,3 +132,49 @@ def jittered_grid_sample(
         rng.shuffle(values)
         out[name] = values
     return out
+
+
+def sample_uniform_in_warped_time(times, plus, cross, warping, n_samples: int,
+                                  mass_ratio: float | None = None):
+    """Resample a waveform at ``n_samples`` points uniform in warped time.
+
+    The sample *times* are uniform in the warped coordinate; the strain at
+    those times is the cubic spline of the native samples in physical time, as
+    used by ``LALSimulationApproximant.time_domain(..., times=...)``.
+
+    Do not interpolate linearly in the warped coordinate: the warp is strongly
+    curved at merger, and doing so put errors of typically 0.3% (up to ~5%)
+    into the training targets there, shrinking the surrogate's amplitude.
+
+    Parameters
+    ----------
+    times, plus, cross : array_like
+        Native, increasing time samples and the two polarisations.
+    warping : TimeWarping
+    n_samples : int
+    mass_ratio : float or None
+        Passed to mass-ratio-dependent warpings.
+
+    Returns
+    -------
+    physical_times : ndarray, float32 precision, shape (n_samples,)
+    plus_sampled, cross_sampled : ndarray, shape (n_samples,)
+        Strain evaluated at exactly the returned times.
+    """
+    import torch
+    from scipy.interpolate import CubicSpline
+
+    times = np.asarray(times, dtype=np.float64)
+    warped = warping.warp(
+        torch.tensor(times, dtype=torch.float32), mass_ratio=mass_ratio
+    ).numpy()
+    uniform = np.linspace(warped[0], warped[-1], n_samples)
+    physical = warping.unwarp(
+        torch.tensor(uniform, dtype=torch.float32), mass_ratio=mass_ratio
+    ).numpy()
+    # float32 round-off can put the end points a hair outside the native span.
+    at = np.clip(physical.astype(np.float64), times[0], times[-1])
+    plus_sampled = CubicSpline(times, np.asarray(plus, dtype=np.float64))(at)
+    cross_sampled = CubicSpline(times, np.asarray(cross, dtype=np.float64))(at)
+    return physical, plus_sampled, cross_sampled
+
