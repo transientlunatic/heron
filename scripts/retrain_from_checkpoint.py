@@ -74,6 +74,9 @@ else:
     assert not a.add_q, "--add-q needs --targets cubic"
     train_x, y_plus, y_cross = ck["train_x"], ck["train_y_plus"], ck["train_y_cross"]
 print(f"training points: {len(train_x)}", flush=True)
+# Above cholesky_size gpytorch falls back to inexact iterative solves; keep the
+# factorisation exact when extra nodes take N past the stored value.
+settings["cholesky_size"] = max(settings["cholesky_size"], len(train_x))
 print("settings:", settings, "| iterations", a.iterations, "| envelope_noise", a.envelope_noise,
       "| targets", a.targets, "| add_q", a.add_q, "| residual_profile", a.residual_profile, flush=True)
 t0 = time.time()
