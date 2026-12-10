@@ -3,9 +3,11 @@
 # a provenance sidecar. Usage: run_frozen.sh OUTPUT_PREFIX SCRIPT [ARGS...]
 # The env's installed heron is an unversioned copy, so PYTHONPATH forces this worktree.
 set -euo pipefail
-WT=/home/daniel/repositories/ligo/heron-registry
-CKPT=/scratch/wiay/daniel/heron-frozen/phenomd_nonspinning_dense30_demod_env28u_eta.pt
-SHA=3feffb4e269e62564038462f32b971eb295ce9a4da02de2f974f56d91b1b94ff
+# Detached worktree of the code the frozen model is used with. It must support
+# envelope_noise, or the model is silently predicted with flat noise.
+WT=/home/daniel/repositories/ligo/heron-frozen-code
+CKPT=/home/daniel/heron-frozen-models/phenomd_nonspinning_dense30_demod_env28u_eta_scaled_prof.pt
+SHA=8709dc2d60fbe98695293eae6d81b9e52e90cc0b4de5f80396d89931540490f6
 OUT="$1"; shift; SCRIPT="$1"; shift
 [ "$(sha256sum "$CKPT" | cut -d' ' -f1)" = "$SHA" ] || { echo "checkpoint hash mismatch" >&2; exit 3; }
 cd "$WT"; export PYTHONPATH="$WT"

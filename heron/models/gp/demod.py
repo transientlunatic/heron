@@ -151,10 +151,14 @@ class DemodGPSurrogate(WaveformSurrogate):
         (needs ``envelope_knots``).
     envelope_knots : int
         If > 0, the inner GPs use a learned time envelope s(t) (piecewise-linear
-        log s through this many knots) multiplying the kernel amplitude and
-        scaling the noise variance by s^2, fitted by marginal likelihood. This
-        lets the prior variance follow how the residual actually varies in time
-        (see :class:`~heron.models.gp.kernels.TimeEnvelope`). 0 = stationary.
+        log s through this many knots) multiplying the kernel amplitude,
+        fitted by marginal likelihood. This lets the prior variance follow how
+        the residual actually varies in time (see
+        :class:`~heron.models.gp.kernels.TimeEnvelope`). 0 = stationary.
+    envelope_noise : {"scaled", "flat"}
+        With an envelope: ``"scaled"`` (default) makes the observation noise
+        sigma^2 s(t)^2 as well; ``"flat"`` keeps it constant, which is how
+        checkpoints saved without this setting behave.
     """
 
     def __init__(
@@ -187,6 +191,7 @@ class DemodGPSurrogate(WaveformSurrogate):
         q_warping: str | None = None,
         envelope_smoothness: float = 1e-3,
         objective: str = "mll",
+        envelope_noise: str = "scaled",
     ):
         self._device = torch.device(device)
         self.output_scale = output_scale
@@ -290,6 +295,7 @@ class DemodGPSurrogate(WaveformSurrogate):
             q_warping=q_warping,
             envelope_smoothness=envelope_smoothness,
             objective=objective,
+            envelope_noise=envelope_noise,
         )
 
     # -- reference / phase-correction helpers ------------------------------
@@ -651,6 +657,7 @@ class DemodGPSurrogate(WaveformSurrogate):
             "amp_floor_rel": self.amp_floor_rel,
             "envelope_knots": self._gp.envelope_knots,
             "q_envelope_knots": self._gp.q_envelope_knots,
+            "envelope_noise": self._gp.envelope_noise,
             "q_warping": self._gp.q_warping,
         }
         torch.save(checkpoint, path)
@@ -719,6 +726,9 @@ class DemodGPSurrogate(WaveformSurrogate):
             amp_floor_rel=checkpoint.get("amp_floor_rel", 1e-3),
             envelope_knots=checkpoint.get("envelope_knots", 0),
             q_envelope_knots=checkpoint.get("q_envelope_knots", 0),
+            # Absent in checkpoints trained before the noise was actually
+            # scaled: they must keep predicting with flat noise.
+            envelope_noise=checkpoint.get("envelope_noise", "flat"),
             q_warping=checkpoint.get("q_warping"),
         )
 
