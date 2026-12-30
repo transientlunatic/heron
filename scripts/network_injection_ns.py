@@ -139,10 +139,20 @@ def main() -> None:
     ap.add_argument("--distance", type=float, default=1500.0,
                     help="Injected luminosity distance (Mpc); sets the SNR.")
     ap.add_argument("--approximant", default="IMRPhenomD")
+    ap.add_argument("--align-to", default=None,
+                    help="express the injected approximant in this one's time "
+                    "and phase convention (use the surrogate's reference, "
+                    "normally IMRPhenomXAS, for cross-family injections)")
+    ap.add_argument("--marginalize-phase", action="store_true",
+                    help="analytically marginalise coalescence phase")
     ap.add_argument("--self-inject", action="store_true",
                     help="Inject the surrogate's own prediction (mismatch=0).")
     ap.add_argument("--sample-rate", type=float, default=512.0)
     ap.add_argument("--duration", type=float, default=0.5)
+    ap.add_argument("--f-low", type=float, default=20.0,
+                    help="Low-frequency cutoff (Hz) for injection and likelihood.")
+    ap.add_argument("--zero-noise", action="store_true",
+                    help="analyse the noiseless signal, to isolate systematic bias")
     ap.add_argument("--no-uncertainty", action="store_true",
                     help="K=0 matched filter instead of GP-marginalised.")
     ap.add_argument("--k-smoothing-grid-spacing", type=float, default=None)
@@ -179,8 +189,15 @@ def main() -> None:
     else:
         from heron.train import _get_approximant
         source, src_desc = _get_approximant(args.approximant), args.approximant
-    inj = Injection(times=times, detectors=network, parameters=truth, f_low=20.0)
+        if args.align_to is not None:
+            from heron.models.aligned import AlignedApproximant
+            source = AlignedApproximant(source, _get_approximant(args.align_to))
+            src_desc += f" aligned to {args.align_to}"
+    inj = Injection(times=times, detectors=network, parameters=truth, f_low=args.f_low,
+                    generation_f_min=20.0)
     injres = inj.generate(source, rng=rng)
+    if args.zero_noise:
+        injres.data = dict(injres.signals)
     print(f"Injected {src_desc} at q={args.q_true}, d={args.distance} Mpc")
     for p, s in injres.snrs.items():
         print(f"  {p} SNR = {s:.2f}")
@@ -194,11 +211,16 @@ def main() -> None:
         k_offsets = [o for o in np.linspace(-half, half, 5) if abs(o) > 1e-9]
     like = NetworkLikelihood(
         data=injres.data, times=times, detectors=network, surrogate=surrogate,
-        f_low=20.0, use_waveform_uncertainty=use_unc, device=args.device,
+        f_low=args.f_low, use_waveform_uncertainty=use_unc, device=args.device,
         k_smoothing_offsets=k_offsets,
         covariance_inflation=args.covariance_inflation,
+        marginalize_phase=args.marginalize_phase,
     )
     fixed = {k: v for k, v in truth.items() if k not in sample}
+    if args.marginalize_phase:
+        if "coalescence_phase" in sample:
+            raise SystemExit("--marginalize-phase cannot also sample coalescence_phase")
+        fixed.pop("coalescence_phase", None)
     log_likelihood = _FixedParamLikelihood(like, fixed)
 
     prior = build_prior(sample, truth, args)

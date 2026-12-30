@@ -59,6 +59,10 @@ class Injection:
         Low-frequency cutoff (Hz) for the noise PSD and SNR computation.
     generation_sample_rate : float
         Sample rate handed to LAL when the source is an approximant.
+    generation_f_min : float or None
+        Start frequency (Hz) for an approximant source; defaults to ``f_low``.
+        Set it to the surrogate's training value so that the waveform start and
+        any alignment match what the surrogate learned.
     """
 
     times: np.ndarray
@@ -66,6 +70,7 @@ class Injection:
     parameters: dict
     f_low: float = 20.0
     generation_sample_rate: float = 4096.0
+    generation_f_min: float | None = None
     _hp_mask: np.ndarray = field(init=False, repr=False)
 
     def __post_init__(self):
@@ -113,10 +118,13 @@ class Injection:
     def _approximant_signal(self, source, t_rel, fp, fc, extr):
         import astropy.units as u
 
+        # Generate face on and project exactly as the likelihood does, so that
+        # coalescence phase and inclination combine in the same order (valid for
+        # the dominant mode, which is all the surrogates model).
         p = {
             "mass_ratio": float(self.parameters["mass_ratio"]),
-            "inclination": extr["inclination"],
-            "f_min": self.f_low * u.Hertz,
+            "inclination": 0.0,
+            "f_min": (self.generation_f_min or self.f_low) * u.Hertz,
             "delta_t": (1.0 / self.generation_sample_rate) * u.second,
         }
         if "total_mass" in self.parameters:
@@ -124,13 +132,12 @@ class Injection:
         if extr["distance"] is not None:
             p["luminosity_distance"] = float(extr["distance"]) * u.Mpc
         wf = source.time_domain(p, times=t_rel)
-        hp = np.asarray(wf["plus"].data, dtype=float)
-        hc = np.asarray(wf["cross"].data, dtype=float)
-        phic = extr["coalescence_phase"]
-        if phic != 0.0:
-            c2, s2 = np.cos(2.0 * phic), np.sin(2.0 * phic)
-            hp, hc = c2 * hp - s2 * hc, s2 * hp + c2 * hc
-        return fp * hp + fc * hc
+        mu, _ = project_polarisations(
+            wf, f_plus=fp, f_cross=fc,
+            inclination=extr["inclination"],
+            coalescence_phase=extr["coalescence_phase"],
+        )
+        return mu
 
     # ------------------------------------------------------------------
 

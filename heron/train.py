@@ -43,6 +43,8 @@ APPROXIMANT_REGISTRY = {
     "IMRPhenomXAS": ("heron.models.lalsimulation", "IMRPhenomXAS"),
     "SEOBNRv3": ("heron.models.lalsimulation", "SEOBNRv3"),
     "SEOBNRv4": ("heron.models.lalsimulation", "SEOBNRv4"),
+    "NRHybSur3dq8": ("heron.models.external", "NRHybSur3dq8"),
+    "TEOBResumS": ("heron.models.external", "TEOBResumS"),
 }
 
 
@@ -66,6 +68,33 @@ def _get_approximant(name: str):
         )
     cls = _import_class(*APPROXIMANT_REGISTRY[name])
     return cls()
+
+
+def _get_oracle(settings: dict, name: str):
+    """The training approximant, in ``align_to``'s convention if that is set."""
+    approximant = _get_approximant(name)
+    align_to = settings.get("align_to")
+    if align_to is None:
+        return approximant
+    from heron.models.aligned import AlignedApproximant
+
+    return AlignedApproximant(approximant, _get_approximant(align_to),
+                              f_low=settings.get("f_low", 20.0))
+
+
+def _aligned_phase_correction(settings: dict):
+    """``phase_correction`` for a residual model: zero for an aligned oracle."""
+    align_to = settings.get("align_to")
+    if align_to is None:
+        return settings.get("phase_correction")
+    base = settings.get("base_approximant", "IMRPhenomXAS")
+    if align_to != base:
+        raise ValueError(
+            f"align_to ({align_to}) must equal base_approximant ({base})"
+        )
+    if settings.get("phase_correction") not in (None, 0.0):
+        raise ValueError("an aligned oracle takes no phase_correction")
+    return 0.0
 
 
 def _build_mean_module(settings: dict, warping=None, target: str = "strain"):
@@ -236,7 +265,7 @@ def generate_training_data_fixed(settings: dict) -> TrainingSet:
     )
 
     approximant_name = settings.get("approximant", "IMRPhenomPv2")
-    approximant = _get_approximant(approximant_name)
+    approximant = _get_oracle(settings, approximant_name)
 
     all_q = []
     all_t = []
@@ -370,7 +399,7 @@ def generate_training_data_scattered(settings: dict) -> TrainingSet:
     )
 
     approximant_name = settings.get("approximant", "IMRPhenomPv2")
-    approximant = _get_approximant(approximant_name)
+    approximant = _get_oracle(settings, approximant_name)
 
     all_q = []
     all_t = []
@@ -463,14 +492,17 @@ def train_demod_kron(train_settings: dict):
         "Generating %d x %d Kronecker grid (oracle=%s, tau in [%g, %g] M)",
         len(mass_ratios), len(tau), oracle_name, tau_lo, tau_hi,
     )
+    oracle = oracle_name
+    if train_settings.get("align_to") is not None:
+        oracle = _get_oracle(train_settings, oracle_name)
     y_plus, y_cross = generate_kronecker_grid(
-        oracle_name, mass_ratios, tau, reference_mass, reference_distance, f_low,
+        oracle, mass_ratios, tau, reference_mass, reference_distance, f_low,
     )
     return KroneckerDemodGPSurrogate(
         mass_ratios, tau, y_plus, y_cross,
         base_approximant=base_name,
         oracle_approximant=oracle_name,
-        phase_correction=train_settings.get("phase_correction"),
+        phase_correction=_aligned_phase_correction(train_settings),
         reference_mass=reference_mass,
         reference_distance=reference_distance,
         f_low=f_low,
@@ -523,6 +555,9 @@ def heron_train(settings):
         logger.info(f"Checkpoint saved to {checkpoint_path}")
         return model
 
+    if train_settings.get("align_to") is not None and train_settings.get("model") != "demod":
+        raise ValueError("align_to is only supported for model: demod or demod_kron")
+
     # --- Step 1: Get training data ---
     mode = train_settings.get("mode", "fixed")
 
@@ -537,7 +572,7 @@ def heron_train(settings):
         from heron.training.active import active_learning_loop
 
         approximant_name = train_settings.get("approximant", "IMRPhenomPv2")
-        approximant = _get_approximant(approximant_name)
+        approximant = _get_oracle(train_settings, approximant_name)
 
         parameter_bounds = train_settings.get(
             "parameter_space", {"mass_ratio": (0.1, 1.0)}
@@ -681,8 +716,9 @@ def heron_train(settings):
         )
         model_kwargs["oracle_approximant"] = train_settings.get("approximant", "IMRPhenomD")
         model_kwargs["f_low"] = train_settings.get("f_low", 20.0)
-        if "phase_correction" in train_settings:
-            model_kwargs["phase_correction"] = train_settings["phase_correction"]
+        phase_correction = _aligned_phase_correction(train_settings)
+        if phase_correction is not None:
+            model_kwargs["phase_correction"] = phase_correction
         if "covariance_inflation" in train_settings:
             model_kwargs["covariance_inflation"] = train_settings["covariance_inflation"]
     else:
