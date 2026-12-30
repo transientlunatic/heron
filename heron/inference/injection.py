@@ -59,6 +59,10 @@ class Injection:
         Low-frequency cutoff (Hz) for the noise PSD and SNR computation.
     generation_sample_rate : float
         Sample rate handed to LAL when the source is an approximant.
+    generation_f_min : float or None
+        Start frequency (Hz) for an approximant source; defaults to ``f_low``.
+        Set it to the surrogate's training value so that the waveform start and
+        any alignment match what the surrogate learned.
     """
 
     times: np.ndarray
@@ -66,6 +70,7 @@ class Injection:
     parameters: dict
     f_low: float = 20.0
     generation_sample_rate: float = 4096.0
+    generation_f_min: float | None = None
     _hp_mask: np.ndarray = field(init=False, repr=False)
 
     def __post_init__(self):
@@ -119,7 +124,7 @@ class Injection:
         p = {
             "mass_ratio": float(self.parameters["mass_ratio"]),
             "inclination": 0.0,
-            "f_min": self.f_low * u.Hertz,
+            "f_min": (self.generation_f_min or self.f_low) * u.Hertz,
             "delta_t": (1.0 / self.generation_sample_rate) * u.second,
         }
         if "total_mass" in self.parameters:

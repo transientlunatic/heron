@@ -149,6 +149,10 @@ def main() -> None:
                     help="Inject the surrogate's own prediction (mismatch=0).")
     ap.add_argument("--sample-rate", type=float, default=512.0)
     ap.add_argument("--duration", type=float, default=0.5)
+    ap.add_argument("--f-low", type=float, default=20.0,
+                    help="Low-frequency cutoff (Hz) for injection and likelihood.")
+    ap.add_argument("--zero-noise", action="store_true",
+                    help="analyse the noiseless signal, to isolate systematic bias")
     ap.add_argument("--no-uncertainty", action="store_true",
                     help="K=0 matched filter instead of GP-marginalised.")
     ap.add_argument("--k-smoothing-grid-spacing", type=float, default=None)
@@ -189,8 +193,11 @@ def main() -> None:
             from heron.models.aligned import AlignedApproximant
             source = AlignedApproximant(source, _get_approximant(args.align_to))
             src_desc += f" aligned to {args.align_to}"
-    inj = Injection(times=times, detectors=network, parameters=truth, f_low=20.0)
+    inj = Injection(times=times, detectors=network, parameters=truth, f_low=args.f_low,
+                    generation_f_min=20.0)
     injres = inj.generate(source, rng=rng)
+    if args.zero_noise:
+        injres.data = dict(injres.signals)
     print(f"Injected {src_desc} at q={args.q_true}, d={args.distance} Mpc")
     for p, s in injres.snrs.items():
         print(f"  {p} SNR = {s:.2f}")
@@ -204,7 +211,7 @@ def main() -> None:
         k_offsets = [o for o in np.linspace(-half, half, 5) if abs(o) > 1e-9]
     like = NetworkLikelihood(
         data=injres.data, times=times, detectors=network, surrogate=surrogate,
-        f_low=20.0, use_waveform_uncertainty=use_unc, device=args.device,
+        f_low=args.f_low, use_waveform_uncertainty=use_unc, device=args.device,
         k_smoothing_offsets=k_offsets,
         covariance_inflation=args.covariance_inflation,
         marginalize_phase=args.marginalize_phase,
