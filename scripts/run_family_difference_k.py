@@ -10,10 +10,11 @@ Models: ``phenom``/``seob`` (no K), ``phenom+K``/``seob+K`` (centred on that
 surrogate, delta = other - centre) and ``mixed`` (centred on the mean of the
 two, delta = half their difference).
 
-    CROSS_FAMILY_DIR=... PYTHONPATH=.:scripts python scripts/run_family_difference_k.py
+    CROSS_FAMILY_DIR=... PYTHONPATH=.:scripts python scripts/run_family_difference_k.py [Q_TRUE ...]
 """
 import json
 import os
+import sys
 import time
 import warnings
 
@@ -34,10 +35,10 @@ C, S = np.cos(PHI), np.sin(PHI)
 
 
 class Problem:
-    def __init__(self, data_name, snr, surrogates):
+    def __init__(self, data_name, snr, surrogates, q_true=Q_TRUE):
         self.sur = surrogates
         _, like, self.truth, self.snr = setup(
-            data_name, surrogates["phenom"].s, snr, False)
+            data_name, surrogates["phenom"].s, snr, False, q_true)
         model = like(surrogates["phenom"])
         self.times = np.asarray(model.times, float)
         self.net = [ch.detector for ch in model._channels]
@@ -125,8 +126,8 @@ def spread(x, p):
     return np.sqrt(max(np.sum(p * x**2) - np.sum(p * x)**2, 0.0))
 
 
-def run(data_name, snr, surrogates):
-    problem = Problem(data_name, snr, surrogates)
+def run(data_name, snr, surrogates, q_true=Q_TRUE):
+    problem = Problem(data_name, snr, surrogates, q_true)
     lattice = 0.00125 if snr > 50 else 0.005
     q = np.round(np.arange(Q_BOUNDS[0], Q_BOUNDS[1] + 1e-9, 0.01), 5)
     dt = np.linspace(-TC_HALF, TC_HALF, 49)
@@ -166,9 +167,12 @@ def run(data_name, snr, surrogates):
         _, info = problem.logl(q[i], dt[j])
         results[m] = dict(
             median=med, lo90=lo, hi90=hi, mean=mean, std=std,
-            offset_sigma=(mean - Q_TRUE) / std,
-            cdf_at_truth=float(np.interp(Q_TRUE, q, cdf)),
+            offset_sigma=(mean - q_true) / std,
+            cdf_at_truth=float(np.interp(q_true, q, cdf)),
             max_logl=float(g.max()),
+            at_bound=bool(max(pq[0] if q[0] == Q_BOUNDS[0] else 0,
+                              pq[-1] if q[-1] == Q_BOUNDS[1] else 0)
+                          > 0.01 * pq.max()),
             a_hat=float(info[m][0]) if m in info else None,
             delta_norm=float(info[m][1]) if m in info else None,
             q=q.tolist(), p=(pq / np.gradient(q)).tolist())
@@ -182,14 +186,17 @@ def run(data_name, snr, surrogates):
 def main():
     surrogates = {t: Cached(load(t)) for t in ("phenom", "seob")}
     os.makedirs(f"{HERE}/family_k", exist_ok=True)
-    for snr in (20, 100):
-        for data_name in ("SEOBNRv4", "NRHybSur3dq8"):
-            start = time.time()
-            print(data_name, snr, flush=True)
-            results = run(data_name, snr, surrogates)
-            with open(f"{HERE}/family_k/{data_name}_snr{snr}.json", "w") as f:
-                json.dump(results, f)
-            print(f"  took {(time.time() - start) / 60:.1f} min", flush=True)
+    for q_true in [float(x) for x in sys.argv[1:]] or [Q_TRUE]:
+        suffix = "" if q_true == Q_TRUE else f"_q{q_true:.3f}"
+        for snr in (20, 100):
+            for data_name in ("SEOBNRv4", "NRHybSur3dq8"):
+                start = time.time()
+                print(data_name, q_true, snr, flush=True)
+                results = run(data_name, snr, surrogates, q_true)
+                stem = f"{HERE}/family_k/{data_name}_snr{snr}{suffix}"
+                with open(stem + ".json", "w") as f:
+                    json.dump(results, f)
+                print(f"  took {(time.time() - start) / 60:.1f} min", flush=True)
 
 
 if __name__ == "__main__":

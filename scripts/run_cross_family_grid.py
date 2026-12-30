@@ -99,8 +99,8 @@ class Windowed:
         return out
 
 
-def setup(data_name, surrogate, snr, with_k):
-    truth = dict(mass_ratio=Q_TRUE, total_mass=60.0, tc=TC, ra=1.95, dec=-1.27, psi=0.82,
+def setup(data_name, surrogate, snr, with_k, q_true=Q_TRUE):
+    truth = dict(mass_ratio=q_true, total_mass=60.0, tc=TC, ra=1.95, dec=-1.27, psi=0.82,
                  luminosity_distance=1000.0, inclination=0.5, coalescence_phase=1.1)
     times = TC - 1.5 + np.arange(2048) / 1024
     net = [Detector.from_name(d) for d in ("H1", "L1")]
