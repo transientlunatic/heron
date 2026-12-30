@@ -29,6 +29,8 @@ APPROXIMANT_REGISTRY = {
     "IMRPhenomXAS": ("heron.models.lalsimulation", "IMRPhenomXAS"),
     "SEOBNRv3": ("heron.models.lalsimulation", "SEOBNRv3"),
     "SEOBNRv4": ("heron.models.lalsimulation", "SEOBNRv4"),
+    "NRHybSur3dq8": ("heron.models.external", "NRHybSur3dq8"),
+    "TEOBResumS": ("heron.models.external", "TEOBResumS"),
     "SineGaussian": ("heron.models.testing", "SineGaussianWaveform"),
 }
 

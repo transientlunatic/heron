@@ -7,7 +7,9 @@ over. Biases are quoted in units of the Fisher width at SNR 24, computed from
 IMRPhenomXAS ((2,2) cases) or IMRPhenomXHM (higher modes). bias/width scales
 linearly with SNR.
 
-Needs lalsuite, gwsurrogate (with the NRHybSur3dq8 data), pyseobnr and
+Noise is weighted by the likelihood's curve (LAL zero-detuned high power).
+
+Needs heron, lalsuite, gwsurrogate (with the NRHybSur3dq8 data), pyseobnr and
 teobresums. About 25 minutes on 4 cores::
 
     OMP_NUM_THREADS=1 python scripts/map_cross_family_bias.py --out results
@@ -26,17 +28,16 @@ import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.optimize import least_squares, minimize
 
+from heron.evaluation.psd import aligo_design_psd
+
 warnings.filterwarnings("ignore")
 
 FS_GEN, DT_GEN, FS, DT, N = 4096., 1/4096, 2048., 1/2048, 2**14
 FGEN, FLOW, FHI, DIST = 15., 22., 1000., 100.
 f = np.fft.rfftfreq(N, DT)
 g = (np.arange(N) - N*3//4)*DT              # peak at g=0, 6 s before, 2 s after
-x = f/215.
-with np.errstate(all='ignore'):
-    S = 1e-49*(x**-4.14 - 5*x**-2 + 111*(1-x**2+x**4/2)/(1+x**2/2))
 band = (f >= FLOW) & (f < FHI)
-sqW = np.where(band, 1/np.sqrt(np.where(band, S, 1)), 0)[band]*np.sqrt(4*DT/N)
+sqW = np.sqrt(4*DT/N)/np.sqrt(aligo_design_psd(f[band]))   # the likelihood's curve
 def white(s):                                # |white(s)|^2 = SNR^2
     return np.fft.rfft(s, axis=-1)[..., band]*sqW
 fb = f[band]
@@ -108,7 +109,7 @@ def harmonics(name, q, M, chi, iota, hm):
         H = hp - 1j*hc; tpk = peak_time(t, H)
         return np.array([0]), place(t, H, tpk)[None]
     if not hm:
-        t, H = lal_pol({'XAS': 'IMRPhenomXAS', 'D': 'IMRPhenomD'}[name], q, M, chi, iota, 0.)
+        t, H = lal_pol({'XAS': 'IMRPhenomXAS', 'D': 'IMRPhenomD', 'v4': 'SEOBNRv4'}[name], q, M, chi, iota, 0.)
         return np.array([0]), place(t, H, peak_time(t, H))[None]
     K = 11                                    # XHM: Fourier decompose in phiRef
     out = [lal_pol('IMRPhenomXHM', q, M, chi, iota, 2*np.pi*k/K) for k in range(K)]
@@ -272,9 +273,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--out", type=Path, default=Path("results"))
     parser.add_argument("--processes", type=int, default=4)
+    parser.add_argument("--no-hm", action="store_true", help="(2,2) cases only")
     args = parser.parse_args()
     args.out.mkdir(exist_ok=True)
-    cases = build_cases()
+    cases = [c for c in build_cases() if not (args.no_hm and c[6])]
     print(f"{len(cases)} cases", flush=True)
     with mp.get_context("spawn").Pool(args.processes) as pool:
         results = list(pool.imap(run, cases, chunksize=1))

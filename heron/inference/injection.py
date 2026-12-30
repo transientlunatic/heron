@@ -113,9 +113,12 @@ class Injection:
     def _approximant_signal(self, source, t_rel, fp, fc, extr):
         import astropy.units as u
 
+        # Generate face on and project exactly as the likelihood does, so that
+        # coalescence phase and inclination combine in the same order (valid for
+        # the dominant mode, which is all the surrogates model).
         p = {
             "mass_ratio": float(self.parameters["mass_ratio"]),
-            "inclination": extr["inclination"],
+            "inclination": 0.0,
             "f_min": self.f_low * u.Hertz,
             "delta_t": (1.0 / self.generation_sample_rate) * u.second,
         }
@@ -124,13 +127,12 @@ class Injection:
         if extr["distance"] is not None:
             p["luminosity_distance"] = float(extr["distance"]) * u.Mpc
         wf = source.time_domain(p, times=t_rel)
-        hp = np.asarray(wf["plus"].data, dtype=float)
-        hc = np.asarray(wf["cross"].data, dtype=float)
-        phic = extr["coalescence_phase"]
-        if phic != 0.0:
-            c2, s2 = np.cos(2.0 * phic), np.sin(2.0 * phic)
-            hp, hc = c2 * hp - s2 * hc, s2 * hp + c2 * hc
-        return fp * hp + fc * hc
+        mu, _ = project_polarisations(
+            wf, f_plus=fp, f_cross=fc,
+            inclination=extr["inclination"],
+            coalescence_phase=extr["coalescence_phase"],
+        )
+        return mu
 
     # ------------------------------------------------------------------
 
